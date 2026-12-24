@@ -9,6 +9,8 @@ import os
 import re
 import shutil
 import subprocess
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
@@ -273,16 +275,6 @@ class MediaExtractor(BaseDownloaderModule):
             cmd += ["--extractor-args", f"youtube:player_client={client}"]
             cmd.append("--geo-bypass")
         return cmd
-
-    @staticmethod
-    def _cleanup_partial_downloads(directory: Path) -> None:
-        """Remove ``.part`` / ``.ytdl`` leftovers from a failed attempt."""
-        try:
-            for path in directory.glob("*"):
-                if path.is_file() and path.name.endswith(_PARTIAL_SUFFIXES):
-                    path.unlink(missing_ok=True)
-        except OSError as exc:
-            logger.debug("Could not clean partial downloads in %s: %s", directory, exc)
 
     # ── URL routing ─────────────────────────────────────────────
 
@@ -622,14 +614,19 @@ class MediaExtractor(BaseDownloaderModule):
 
         output_dir = Path(job.file_path).parent if job.file_path else Path.home()/"Downloads"/"OmniDownloader"
         output_dir.mkdir(parents=True, exist_ok=True)
-        output_tpl = str(output_dir / "%(title)s.%(ext)s")
-        before = {p.name for p in output_dir.glob("*")}
+        # Each attempt downloads into its own scratch directory.  yt-dlp answers
+        # an existing output file with "has already been downloaded" and exit
+        # code 0 without writing anything, so verifying in the final folder could
+        # read a *previous* 360p file and call it this attempt's result — that is
+        # why a fixed 1080p download still reported 640x360.
+        self._sweep_attempt_dirs(output_dir)
 
         # Try the player client that last worked (or the first candidate),
         # then fall back down the list when YouTube rejects this one.
         candidates = self._client_candidates(job.url, self._yt_client)
         errors: list[tuple[str, str]] = []
         success = False
+        final_path = ""
         for idx, client in enumerate(candidates):
             # One extra try on the *same* client: YouTube's "SABR-only" /
             # "formats missing a URL" answer is intermittent — the identical
@@ -642,46 +639,37 @@ class MediaExtractor(BaseDownloaderModule):
                 # ladder is gone, which is how "FullHD" produced 640x360.
                 attempt_fmt = self._attempt_selector(fmt, expected_height, idx,
                                                      attempt, audio_only)
-                cmd = self._build_download_cmd(job, client, attempt_fmt, ffmpeg_dir, output_tpl)
-                returncode, stderr_out, chosen = await self._stream_download(
-                    cmd, job, progress_callback)
-                if returncode == 0:
-                    # Exit code 0 does not mean "the stream you asked for": a
-                    # ``/`` fallback satisfies it with anything.  Verify.
-                    produced = self._find_downloaded_file(output_dir, before)
-                    problem = self._quality_mismatch(produced, chosen,
-                                                     attempt_fmt, expected_height)
-                    if not problem:
-                        success = True
-                        break
+                ok, published, err, kind = await self._run_attempt(
+                    job, client, attempt_fmt, ffmpeg_dir, output_dir, progress_callback)
+                if ok:
+                    success = True
+                    final_path = published
+                    break
+                errors.append((client or "(default)", err))
+                if kind == "quality":
+                    # Not a flaky answer — the client simply served something
+                    # else.  Another client may still have the real stream, and
+                    # repeating the identical request here would not help.
                     logger.warning(
-                        "yt-dlp exited 0 but delivered the wrong quality "
-                        "(player_client=%s, format=%s): %s — not accepting it",
-                        client, attempt_fmt, problem,
+                        "yt-dlp delivered the wrong quality (player_client=%s, "
+                        "format=%s): %s — trying the next client",
+                        client, attempt_fmt, err,
                     )
-                    errors.append((client or "(default)", problem))
-                    self._discard_output(produced, before)
-                    self._cleanup_partial_downloads(output_dir)
                     continue
-
-                last_err = stderr_out[:500]
-                errors.append((client or "(default)", last_err))
-                if not self._is_retryable_failure(last_err):
+                if not self._is_retryable_failure(err):
                     break
                 # The same-client retry exists for YouTube's intermittent
                 # "SABR-only" answer on the first client.  Every later client is
                 # already being asked with the height selector, so repeating it
                 # there just doubles the wait.
                 if attempt == 0 and idx > 0:
-                    self._cleanup_partial_downloads(output_dir)
                     break
                 logger.warning(
                     "yt-dlp download failed with player_client=%s (%s) — %s",
                     client,
-                    last_err.strip().splitlines()[0][:160] if last_err.strip() else "unknown error",
+                    err.strip().splitlines()[0][:160] if err.strip() else "unknown error",
                     "retrying the same client" if attempt == 0 else "trying the next client",
                 )
-                self._cleanup_partial_downloads(output_dir)
             if success:
                 if client:
                     self._yt_client = client
@@ -698,6 +686,10 @@ class MediaExtractor(BaseDownloaderModule):
             # and a silent quality drop is the bug this whole block exists for.
             job.metadata["status_note"] = (f"{expected_height}p unavailable — "
                                            "best quality instead")
+            # From here on the promise is "whatever is best", so the attempts
+            # below must not be rejected for being lower than the original ask.
+            job.metadata["requested_height"] = expected_height
+            job.metadata["expected_height"] = 0
             best_client, best_height = await self._client_with_best_ladder(
                 job.url, candidates)
             logger.warning(
@@ -707,13 +699,11 @@ class MediaExtractor(BaseDownloaderModule):
             )
             order = [best_client] + [c for c in candidates if c != best_client]
             for fb_client in order:
-                cmd = self._build_download_cmd(job, fb_client, BEST_VIDEO_AUDIO,
-                                               ffmpeg_dir, output_tpl)
-                returncode, stderr_out, chosen = await self._stream_download(
-                    cmd, job, progress_callback)
-                if returncode == 0:
-                    produced = self._find_downloaded_file(output_dir, before)
-                    got = self._probe_height(produced) if produced else 0
+                ok, published, err, _kind = await self._run_attempt(
+                    job, fb_client, BEST_VIDEO_AUDIO, ffmpeg_dir, output_dir,
+                    progress_callback)
+                if ok:
+                    got = self._probe_height(published) if published else 0
                     note = (f"{expected_height}p unavailable — downloaded {got}p"
                             if got else
                             f"{expected_height}p unavailable — downloaded the best quality")
@@ -722,9 +712,9 @@ class MediaExtractor(BaseDownloaderModule):
                         f"{got}p (asked {expected_height}p)" if got else "Best available")
                     job.metadata.pop("status_note", None)
                     success = True
+                    final_path = published
                     break
-                errors.append((fb_client or "(default)", stderr_out[:500]))
-                self._cleanup_partial_downloads(output_dir)
+                errors.append((fb_client or "(default)", err))
 
         self._cancel_events.pop(job.id, None)
         if not success:
@@ -744,11 +734,10 @@ class MediaExtractor(BaseDownloaderModule):
             )
 
         # Point the job at the file this run actually produced
-        produced = self._find_downloaded_file(output_dir, before)
-        if produced:
-            job.file_path = produced
+        if final_path:
+            job.file_path = final_path
         else:
-            logger.warning("yt-dlp reported success but no new file appeared in %s", output_dir)
+            logger.warning("yt-dlp reported success but produced no file in %s", output_dir)
 
         expected = job.metadata.get("expected_checksum")
         if expected and job.file_path:
@@ -904,18 +893,93 @@ class MediaExtractor(BaseDownloaderModule):
                 return found
         return ""
 
+    #: Prefix of the per-attempt scratch directories inside the download folder.
+    _ATTEMPT_DIR_PREFIX = ".omnidl-attempt-"
+
+    def _new_attempt_dir(self, output_dir: Path, job_id: str) -> Path:
+        """A private directory for one download attempt."""
+        path = output_dir / (f"{self._ATTEMPT_DIR_PREFIX}{job_id[:8]}-"
+                             f"{uuid.uuid4().hex[:8]}")
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @classmethod
+    def _sweep_attempt_dirs(cls, output_dir: Path, max_age: float = 86400.0) -> None:
+        """Remove scratch directories a crashed run left behind."""
+        now = time.time()
+        for path in output_dir.glob(f"{cls._ATTEMPT_DIR_PREFIX}*"):
+            try:
+                if path.is_dir() and now - path.stat().st_mtime > max_age:
+                    shutil.rmtree(path, ignore_errors=True)
+            except OSError:
+                continue
+
     @staticmethod
-    def _discard_output(path: str, before: set[str]) -> None:
-        """Delete a file this attempt created — never a pre-existing one."""
-        if not path:
-            return
-        p = Path(path)
-        if p.name in before:
-            return
+    def _publish_result(produced: str, output_dir: Path) -> tuple[str, bool]:
+        """Move a verified download out of its scratch directory.
+
+        Returns ``(path, moved)``.  ``moved`` is False when the file could not
+        leave the scratch directory; the caller then keeps that directory so the
+        finished download is not thrown away.
+        """
+        if not produced:
+            return "", False
+        src = Path(produced)
+        dst = output_dir / src.name
         try:
-            p.unlink(missing_ok=True)
+            if dst.exists():
+                logger.info("Replacing the existing %s with the new download", dst.name)
+                dst.unlink()
+            shutil.move(str(src), str(dst))
         except OSError as exc:
-            logger.debug("Could not discard %s: %s", p, exc)
+            logger.error("Could not move %s into %s: %s", src, output_dir, exc)
+            return str(src), False
+        return str(dst), True
+
+    async def _run_attempt(self, job, client: str | None, selector: str,
+                           ffmpeg_dir: str, output_dir: Path,
+                           progress_callback=None) -> tuple[bool, str, str, str]:
+        """Download one selector into a scratch dir, publish it if it verifies.
+
+        Returns ``(ok, published_path, error_text, kind)``, where *kind* is
+        ``"quality"`` when yt-dlp exited 0 with a stream other than the one the
+        dialog promised, ``"error"`` when the run failed, and empty on success.
+
+        The scratch directory is what makes the verification trustworthy:
+        yt-dlp answers an existing output file with "has already been
+        downloaded" and exit code 0 *without writing anything*, so checking the
+        final folder could read a stale file from an earlier run and blame the
+        new attempt for its quality (a fixed 1080p download still reported
+        640x360 because of exactly that).
+        """
+        expected_height = int(job.metadata.get("expected_height") or 0)
+        attempt_dir = self._new_attempt_dir(output_dir, job.id)
+        keep_dir = False
+        try:
+            cmd = self._build_download_cmd(
+                job, client, selector, ffmpeg_dir,
+                str(attempt_dir / "%(title)s.%(ext)s"))
+            returncode, stderr_out, chosen = await self._stream_download(
+                cmd, job, progress_callback)
+            if returncode != 0:
+                return False, "", stderr_out[:500], "error"
+            produced = self._newest_file(attempt_dir)
+            problem = self._quality_mismatch(produced, chosen, selector,
+                                             expected_height)
+            if problem:
+                return False, "", problem, "quality"
+            if not produced:
+                return False, "", "yt-dlp exited 0 but wrote no file", "error"
+            published, moved = self._publish_result(produced, output_dir)
+            if not moved:
+                keep_dir = True
+                logger.warning(
+                    "Keeping the finished download in %s — it could not be "
+                    "moved into %s", attempt_dir, output_dir)
+            return True, published, "", ""
+        finally:
+            if not keep_dir:
+                shutil.rmtree(attempt_dir, ignore_errors=True)
 
     async def _stream_download(self, cmd: list[str], job,
                               progress_callback=None) -> tuple[int, str, list[str]]:
@@ -1001,21 +1065,17 @@ class MediaExtractor(BaseDownloaderModule):
                 progress_callback(job)
 
     @staticmethod
-    def _find_downloaded_file(output_dir: Path, before: set[str]) -> str:
-        """Return the newest real file produced in *output_dir*.
+    def _newest_file(directory: Path) -> str:
+        """Newest finished file in *directory* (``.part`` leftovers skipped).
 
-        Files that already existed before the run and ``.part`` / ``.ytdl``
-        leftovers are ignored, so a stale file can't be reported as the result.
+        Only ever called on a fresh per-attempt scratch directory, so the file
+        it returns is always the one the attempt just wrote.
         """
-        def _real(path: Path) -> bool:
-            return path.is_file() and not path.name.endswith(_PARTIAL_SUFFIXES)
-
-        produced = [p for p in output_dir.glob("*") if _real(p) and p.name not in before]
-        if not produced:
-            produced = [p for p in output_dir.glob("*") if _real(p)]
-        if not produced:
+        files = [p for p in directory.glob("*")
+                 if p.is_file() and not p.name.endswith(_PARTIAL_SUFFIXES)]
+        if not files:
             return ""
-        return str(max(produced, key=os.path.getmtime))
+        return str(max(files, key=os.path.getmtime))
 
     def _resolve_ffmpeg_dir(self) -> str:
         """Return the directory containing ffmpeg, or empty string."""

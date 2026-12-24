@@ -3,7 +3,7 @@
 
 Regression guarded here: picking "FullHD" in the dialog downloaded 640x360.
 
-Two faults combined:
+Three faults combined:
 
 1. Every video row's selector ended in a bare ``/best``.  yt-dlp satisfies an
    unavailable format id with whatever ``/best`` matches — format 18, 640x360 —
@@ -12,6 +12,11 @@ Two faults combined:
    actually had the HD ladder.  (Live example: metadata came from a client with
    the full 1080p ladder, the download was served by one that could only offer
    format 18.)
+3. Verifying in the download folder read the *previous* 360p file: yt-dlp
+   answers an existing output file with "has already been downloaded" and exit
+   0 without writing anything, so re-downloading the same title never produced
+   a new file and the old 640x360 copy stayed.  Attempts now download into a
+   private scratch directory and are moved into place only after they verify.
 
 The fix is verified here with a stub yt-dlp that models both clients offline:
 a full-ladder client and one that only has 360p, including the silent
@@ -200,6 +205,16 @@ def make_tool(tmp: Path) -> str:
     return str(launcher)
 
 
+def write_test_video(path: Path, height: int) -> None:
+    """Write a one-second clip at *height* (the stub's own file generator)."""
+    width = max(2, height * 16 // 9)
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+         "-i", f"testsrc=size={width}x{height}:rate=5:duration=1",
+         "-c:v", "mpeg4", "-pix_fmt", "yuv420p", str(path)],
+        check=True)
+
+
 def probe_height(path: str) -> int:
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -274,15 +289,22 @@ def test_mismatch_detection(tmp: Path, tool: str) -> None:
     check("unreadable output is not a downgrade (no false alarm)",
           ex._quality_mismatch("", ["18"], "bv*+ba/b", 1080) == "")
 
-    keep = tmp / "keep_me.mp4"
-    keep.write_bytes(b"x")
-    MediaExtractor._discard_output(str(keep), {keep.name})
-    check("a file that existed before the attempt is never deleted", keep.exists())
-
-    throwaway = tmp / "throwaway.mp4"
-    throwaway.write_bytes(b"x")
-    MediaExtractor._discard_output(str(throwaway), set())
-    check("a downgraded attempt's own file is removed", not throwaway.exists())
+    # Publishing is what puts a verified download into the download folder —
+    # and it replaces an older copy of the same title, because re-downloading a
+    # video at another quality is the normal case.
+    out = tmp / "publish"
+    out.mkdir()
+    old_copy = out / "Fake Video.mp4"
+    old_copy.write_bytes(b"old")
+    scratch = tmp / "scratch"
+    scratch.mkdir()
+    fresh = scratch / "Fake Video.mp4"
+    fresh.write_bytes(b"new")
+    published, moved = MediaExtractor._publish_result(str(fresh), out)
+    check("a verified download is moved next to the old copy",
+          moved and Path(published) == old_copy and old_copy.read_bytes() == b"new",
+          f"moved={moved} path={published}")
+    check("the scratch copy is gone after publishing", not fresh.exists())
 
 
 async def test_dialog_selection_downloads_the_requested_height(tmp: Path, tool: str) -> None:
@@ -341,6 +363,39 @@ async def test_dialog_selection_downloads_the_requested_height(tmp: Path, tool: 
           best_got == 1080, f"{best_got}p")
 
 
+async def test_stale_file_is_not_mistaken_for_the_download(tmp: Path, tool: str) -> None:
+    """The exact complaint: re-downloading kept the old 640x360 file.
+
+    yt-dlp answers an existing output file with "has already been downloaded"
+    and exit code 0 *without writing anything*.  Verifying in the download
+    folder therefore read the old 360p copy and rejected a correct attempt, so
+    the user was left with 640x360 (and the log blamed the player client).
+    """
+    out = tmp / "stale"
+    out.mkdir(parents=True, exist_ok=True)
+    stale = out / "Fake Video.mp4"
+    write_test_video(stale, 360)          # an earlier run left a 360p copy
+
+    job = DownloadJob(url=URL, file_path=str(out / "video.mp4"))
+    job.metadata.update({
+        "format": "137+bestaudio/b[height=1080]",
+        "expected_height": 1080,
+        "audio_only": False,
+    })
+    ex = MediaExtractor(ytdlp_path=tool)
+    ex._yt_client = "tv_simply"           # the client that only has 360p
+    await ex.start_download(job)
+
+    final = job.file_path or ""
+    got = probe_height(final) if final and Path(final).exists() else 0
+    check("a stale 360p file is replaced by the 1080p download",
+          got == 1080, f"{got}p at {Path(final).name if final else 'nothing'}")
+    check("the old 360p copy is gone", probe_height(str(stale)) == 1080,
+          f"{probe_height(str(stale))}p")
+    leftovers = [p.name for p in out.glob(".omnidl-attempt-*")]
+    check("no attempt scratch dirs are left behind", not leftovers, str(leftovers))
+
+
 async def test_nobody_has_the_height(tmp: Path, tool: str) -> None:
     """When no client can serve 1080p the app says so instead of hiding it."""
     os.environ["OMNI_FAKE_ALL_LOW"] = "1"
@@ -386,6 +441,7 @@ async def main() -> int:
         test_helpers()
         test_mismatch_detection(tmp, tool)
         await test_dialog_selection_downloads_the_requested_height(tmp, tool)
+        await test_stale_file_is_not_mistaken_for_the_download(tmp, tool)
         await test_nobody_has_the_height(tmp, tool)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
