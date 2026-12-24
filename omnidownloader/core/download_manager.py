@@ -68,6 +68,9 @@ class DownloadManager(QObject):
         self._deferred_ids: list[str] = []
         self._speed_timer_task: Optional[asyncio.Task] = None
         self._proxy_manager = None
+        #: "ask" (default) shows the quality dialog for every media job;
+        #: "best" / "1080" / "720" / … answer it in advance from Settings.
+        self._auto_quality = "ask"
         self._tor_manager = None
         # ── Bandwidth management ─────────────────────────────────
         self._bw_manager = BandwidthManager(global_rate=global_max_speed)
@@ -160,6 +163,46 @@ class DownloadManager(QObject):
         self._max_concurrent = max(1, int(value))
         logger.info("Max concurrent downloads set to %d", self._max_concurrent)
         self._wakeup.set()
+
+    def set_auto_quality(self, value: str) -> None:
+        """Quality to use without asking ("ask" keeps the dialog)."""
+        self._auto_quality = str(value or "ask").strip().lower() or "ask"
+
+    def _auto_quality_choice(self, metadata: dict) -> dict:
+        """Format selection that answers the quality dialog in advance.
+
+        Returns ``{}`` when the user wants to be asked (or the link offers no
+        video), otherwise the same fields ``FormatSelectionDialog`` would hand
+        over — so the download is verified against the promised height either
+        way.  A specific height falls back to the closest lower one the link
+        actually offers instead of failing.
+        """
+        mode = self._auto_quality
+        if mode in ("", "ask", "always"):
+            return {}
+        heights = sorted({int(f.get("height") or 0)
+                          for f in metadata.get("formats", [])
+                          if int(f.get("height") or 0) > 0})
+        if not heights:
+            return {}
+        if mode == "best":
+            height = heights[-1]
+        else:
+            try:
+                wanted = int("".join(ch for ch in mode if ch.isdigit()))
+            except ValueError:
+                return {}
+            lower = [h for h in heights if h <= wanted]
+            if not lower:
+                return {}
+            height = max(lower)
+        from omnidownloader.modules.media_extractor import _height_selector
+        return {
+            "format": _height_selector(height),
+            "expected_height": height,
+            "quality_label": f"{height}p",
+            "audio_only": False,
+        }
 
     def set_default_task_rate(self, rate: float) -> None:
         """Set the default per-task bandwidth cap for all downloads."""
@@ -328,10 +371,40 @@ class DownloadManager(QObject):
         # to 0.5 s of dispatch latency per queued job.
         await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED, timeout=1.0)
 
+    def _apply_output_dir(self, job, mod) -> None:
+        """Give an unresolved job a path inside the configured download folder.
+
+        "Download Directory" in Settings only ever changed a value nobody read:
+        every module fell back to its own hard-coded folder, so media downloads
+        always landed in ``~/Downloads/OmniDownloader`` no matter what was
+        configured.  Media and image jobs take the folder from the *parent* of
+        ``file_path`` (they name the file themselves), HTTP names the file from
+        the response and instead honours ``mod._download_dir``.
+        """
+        if job.file_path:
+            return
+        from omnidownloader.modules.image_scraper import ImageScraper
+        from omnidownloader.modules.media_extractor import MediaExtractor
+        from omnidownloader.modules.torrent_downloader import TorrentDownloader
+
+        if isinstance(mod, TorrentDownloader):
+            return  # the torrent module owns its save path
+        base = Path(self._download_dir)
+        raw = job.file_name or job.metadata.get("title") or ""
+        # safe_filename("") is "download"; keep an empty title empty so each
+        # module's own placeholder ("video", "Images") is used instead.
+        title = _safe_filename(raw) if raw.strip() else ""
+        if isinstance(mod, ImageScraper):
+            job.file_path = str(base / (title or "Images"))
+        elif isinstance(mod, MediaExtractor):
+            # Only the folder matters; MediaExtractor writes %(title)s.%(ext)s.
+            job.file_path = str(base / f"{title or 'video'}.mp4")
+
     async def _dispatch_job(self, job):
         mod = await self._resolve_module(job)
         if mod is None:
             return
+        self._apply_output_dir(job, mod)
 
         # Create per-task bandwidth limiter
         self._bw_manager.create_task_limiter(job.id, rate=0.0)
@@ -361,8 +434,14 @@ class DownloadManager(QObject):
                 await self._enqueue_playlist(job)
                 return
 
-            # Only show format dialog if we have formats
-            if job.metadata.get("formats") and not job.metadata.get("skip_format_dialog"):
+            # "Auto quality" in Settings answers the dialog question in
+            # advance; otherwise ask (when there is anything to ask about).
+            auto = self._auto_quality_choice(job.metadata)
+            if auto:
+                job.metadata.update(auto)
+                logger.info("Auto quality %sp for %s", auto.get("expected_height"), job.id)
+            if (not auto and job.metadata.get("formats")
+                    and not job.metadata.get("skip_format_dialog")):
                 loop = asyncio.get_running_loop()
                 self._format_loops[job.id] = loop
                 self._format_futures[job.id] = loop.create_future()
@@ -423,8 +502,13 @@ class DownloadManager(QObject):
             self.job_state_changed.emit(job.id, job.state.value)
             return
 
-        # Ask for the quality once, using the first entry's format list.
-        if job.metadata.get("formats") and not job.metadata.get("skip_format_dialog"):
+        # Ask for the quality once, using the first entry's format list — or
+        # take it from Settings when "Auto quality" is on.
+        auto = self._auto_quality_choice(job.metadata)
+        if auto:
+            job.metadata.update(auto)
+        if (not auto and job.metadata.get("formats")
+                and not job.metadata.get("skip_format_dialog")):
             loop = asyncio.get_running_loop()
             self._format_loops[job.id] = loop
             self._format_futures[job.id] = loop.create_future()
@@ -444,8 +528,13 @@ class DownloadManager(QObject):
             "format": job.metadata.get("format", ""),
             "audio_only": job.metadata.get("audio_only", False),
             "audio_format": job.metadata.get("audio_format", "bestaudio"),
-            "audio_format_ext": job.metadata.get("audio_format_ext", "mp3"),
+            "audio_format_ext": job.metadata.get("audio_format_ext", ""),
             "quality_label": job.metadata.get("quality_label", ""),
+            # Without the promised height every playlist item was free to
+            # silently fall back to whatever the client served (360p), which
+            # is the exact bug the dialog's own jobs are now protected from.
+            "expected_height": job.metadata.get("expected_height", 0),
+            "requested_height": job.metadata.get("requested_height", 0),
             "subtitles": job.metadata.get("subtitles", []),
             # Children must not re-prompt: the quality was chosen once above.
             "skip_format_dialog": True,

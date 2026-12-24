@@ -198,6 +198,12 @@ def _parse_eta_seconds(eta_str: str) -> float | None:
 class MediaExtractor(BaseDownloaderModule):
     MODULE_NAME = "media"
 
+    #: HLS/DASH streams arrive as fragments; yt-dlp downloads them one at a
+    #: time unless told otherwise, which is why a 5 GiB m3u8 crawled in at a
+    #: fraction of the line speed.  4 is the same default the yt-dlp docs
+    #: recommend for "much faster" downloads without hammering the server.
+    DEFAULT_CONCURRENT_FRAGMENTS = 4
+
     def __init__(self, ytdlp_path="yt-dlp", ffmpeg_path="ffmpeg", proxy_manager=None):
         self._ytdlp = ytdlp_path
         self._ffmpeg = ffmpeg_path
@@ -207,6 +213,28 @@ class MediaExtractor(BaseDownloaderModule):
         self._yt_client: str | None = None
         # Live yt-dlp processes, so pause/resume/cancel can act on them
         self._procs: dict[str, asyncio.subprocess.Process] = {}
+        #: Speed caps in bytes per second (0 = unlimited).  BandwidthManager
+        #: throttles the HTTP module, but yt-dlp is a separate process: without
+        #: ``--limit-rate`` the "speed limit" setting simply did not apply to
+        #: media downloads.
+        self._global_rate: float = 0.0
+        self._task_rate: float = 0.0
+        #: Parallel fragments per download (1 disables the flag entirely).
+        self._concurrent_fragments: int = self.DEFAULT_CONCURRENT_FRAGMENTS
+
+    def set_speed_limits(self, global_bps: float = 0.0,
+                         task_bps: float = 0.0) -> None:
+        """Apply the app-wide and per-task caps to future yt-dlp runs."""
+        self._global_rate = max(0.0, float(global_bps or 0))
+        self._task_rate = max(0.0, float(task_bps or 0))
+
+    def set_concurrent_fragments(self, count: int) -> None:
+        """How many HLS/DASH fragments to fetch in parallel (1 = sequential)."""
+        try:
+            value = int(count)
+        except (TypeError, ValueError):
+            value = self.DEFAULT_CONCURRENT_FRAGMENTS
+        self._concurrent_fragments = max(1, min(16, value))
 
     async def _ensure_ytdlp_available(self) -> str:
         """Ensure yt-dlp exists at ``self._ytdlp``, downloading it if necessary.
@@ -775,6 +803,18 @@ class MediaExtractor(BaseDownloaderModule):
         if ffmpeg_dir:
             cmd += ["--ffmpeg-location", ffmpeg_dir]
 
+        # Parallel fragments: the difference between one stream at a time and
+        # using the whole line on HLS/DASH sources (most YouTube formats).
+        fragments = max(1, min(16, int(self._concurrent_fragments)))
+        if fragments > 1:
+            cmd += ["--concurrent-fragments", str(fragments)]
+
+        # The speed limit has to be passed to yt-dlp itself; the in-process
+        # BandwidthManager only throttles the HTTP module.
+        rate = self._task_rate or self._global_rate
+        if rate > 0:
+            cmd += ["--limit-rate", str(int(rate))]
+
         if job.metadata.get("subtitles"):
             cmd += ["--write-subs", "--sub-langs", "en"]
         self._append_youtube_args(cmd, job.url, client)
@@ -976,6 +1016,11 @@ class MediaExtractor(BaseDownloaderModule):
                 logger.warning(
                     "Keeping the finished download in %s — it could not be "
                     "moved into %s", attempt_dir, output_dir)
+            # Record what was really written: the download card shows this
+            # instead of the quality the dialog merely hoped for.
+            height = self._probe_height(published)
+            if height:
+                job.metadata["actual_height"] = height
             return True, published, "", ""
         finally:
             if not keep_dir:

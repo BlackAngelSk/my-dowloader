@@ -32,3 +32,13 @@ class SettingsPage(QWidget):
         if "theme" in settings:
             idx = {"auto": 0, "dark": 1, "light": 2}.get(settings["theme"], 0)
             self._panel._theme_combo.setCurrentIndex(idx)
+        if "auto_quality" in settings:
+            combo = self._panel._quality_combo
+            idx = combo.findData(str(settings["auto_quality"]))
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+        if "concurrent_fragments" in settings:
+            try:
+                self._panel._fragments_spin.setValue(int(settings["concurrent_fragments"]))
+            except (TypeError, ValueError):
+                pass

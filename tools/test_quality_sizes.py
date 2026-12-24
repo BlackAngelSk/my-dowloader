@@ -347,6 +347,33 @@ def test_card_says_when_quality_was_lowered() -> None:
           "1080p unavailable" in card._sub.text(), card._sub.text())
 
 
+def test_card_shows_the_quality_live() -> None:
+    """The pill appears after the format is chosen, and the file has the last word."""
+    job = DownloadJob(url="https://youtu.be/x", module=DownloadModule.MEDIA)
+    card = DownloadCard(job)
+    check("no quality pill before a format is chosen",
+          card._quality_badge.isHidden(), card._quality_badge.text())
+
+    job.metadata.update({"quality_label": "1080p", "expected_height": 1080})
+    card.update_progress()
+    check("the promised quality appears once the dialog resolved",
+          not card._quality_badge.isHidden() and card._quality_badge.text() == "1080p",
+          card._quality_badge.text())
+
+    # The finished file has the last word: the media module probes it.
+    job.state = DownloadState.COMPLETED
+    job.metadata["actual_height"] = 720
+    card.update_progress()
+    check("a completed card shows the real resolution",
+          card._quality_badge.text() == "720p", card._quality_badge.text())
+
+    job.metadata["quality_note"] = "1080p unavailable — downloaded 720p"
+    job.metadata["quality_label"] = "720p (asked 1080p)"
+    card.update_progress()
+    check("a downgraded download keeps the honest label",
+          card._quality_badge.text() == "720p (asked 1080p)", card._quality_badge.text())
+
+
 def main() -> int:
     app = QApplication(sys.argv)
     assert app is not None
@@ -360,6 +387,7 @@ def main() -> int:
     test_row_selectors_keep_the_height()
     test_download_card_shows_estimate()
     test_card_says_when_quality_was_lowered()
+    test_card_shows_the_quality_live()
 
     failures = [n for n, ok, _ in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failures)}/{len(RESULTS)} checks passed")

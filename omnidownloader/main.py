@@ -70,6 +70,39 @@ def _drain_pending_coros() -> None:
         asyncio.ensure_future(coro)
 
 
+def _kbs_to_bps(value) -> float:
+    """A KB/s setting from the text field, as bytes per second."""
+    try:
+        return max(0.0, float(str(value or "0").strip() or 0) * 1024)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _apply_engine_settings(dm, modules, settings: dict) -> None:
+    """Push the settings that live in the engine to where they are used.
+
+    The speed caps and the "Auto quality" choice have to reach MediaExtractor
+    and DownloadManager explicitly: they are separate objects from the widgets,
+    so a setting saved in the form used to affect nothing until a restart (and
+    the speed limit never affected yt-dlp at all).
+    """
+    from omnidownloader.modules.media_extractor import MediaExtractor
+
+    global_bps = _kbs_to_bps(settings.get("speed_limit_kbs"))
+    task_bps = _kbs_to_bps(settings.get("per_task_limit_kbs"))
+    try:
+        fragments = int(settings.get("concurrent_fragments") or 4)
+    except (TypeError, ValueError):
+        fragments = 4
+    for mod in modules:
+        if isinstance(mod, MediaExtractor):
+            mod.set_speed_limits(global_bps, task_bps)
+            mod.set_concurrent_fragments(fragments)
+        if hasattr(mod, "_download_dir"):
+            mod._download_dir = dm.download_dir
+    dm.set_auto_quality(str(settings.get("auto_quality") or "ask"))
+
+
 def main() -> None:
     # ── Headless diagnostics mode ────────────────────────────────
     # `python -m omnidownloader --diagnose` prints a measured report of what
@@ -132,6 +165,7 @@ def main() -> None:
             dm.set_default_task_rate(float(saved["per_task_limit_kbs"]) * 1024)
         except (TypeError, ValueError):
             pass
+    dm.set_auto_quality(saved.get("auto_quality", "ask"))
     if saved.get("proxy"):
         proxy_mgr.from_dict(saved["proxy"])
     if saved.get("kill_switch_interval"):
@@ -197,9 +231,15 @@ def main() -> None:
             mod._proxy_manager = proxy_mgr
         if isinstance(mod, (HTTPDownloader, TorrentDownloader)):
             mod._bw = dm.bandwidth_manager
+        if isinstance(mod, HTTPDownloader):
+            # HTTP names the file itself; it only needs to know the folder.
+            mod._download_dir = dm.download_dir
         if isinstance(mod, MediaExtractor):
             mod._ytdlp = deps.ytdlp_path
             mod._ffmpeg = deps.ffmpeg_path
+            mod.set_speed_limits(_kbs_to_bps(saved.get("speed_limit_kbs")),
+                                 _kbs_to_bps(saved.get("per_task_limit_kbs")))
+            mod.set_concurrent_fragments(saved.get("concurrent_fragments", 4))
 
     # ── Tor Manager ──────────────────────────────────────────
     from omnidownloader.core.tor_manager import TorManager
@@ -434,6 +474,7 @@ def main() -> None:
     def _persist_settings(settings: dict) -> None:
         """Settings changed in the UI: apply and remember them."""
         window._on_settings_changed(settings)
+        _apply_engine_settings(dm, modules, settings)
         store.save(**{k: v for k, v in settings.items()})
         if settings.get("theme") in ("dark", "light"):
             window._set_theme(settings["theme"])

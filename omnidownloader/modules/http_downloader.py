@@ -291,9 +291,11 @@ class HTTPDownloader(BaseDownloaderModule):
         if not job.file_name:
             job.file_name = meta.get("title") or self._extract_filename(job.url, "")
         if not job.file_path:
-            job.file_path = str(
-                Path.home() / "Downloads" / "OmniDownloader" / job.file_name
-            )
+            # The manager tells us where files go (Settings → Download
+            # Directory); fall back to the old default only when it cannot.
+            base = Path(getattr(self, "_download_dir", "") or
+                        Path.home() / "Downloads" / "OmniDownloader")
+            job.file_path = str(base / job.file_name)
         ensure_directory(job.file_path)
 
         if job.file_size > 0:

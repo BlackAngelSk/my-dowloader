@@ -48,6 +48,29 @@ class SettingsPanel(QWidget):
         self._concurrent_spin.setValue(4)
         dl_form.addRow("Max Concurrent Downloads:", self._concurrent_spin)
 
+        # "Auto quality" answers the quality dialog in advance, so a user who
+        # always wants 1080p never has to click through it.
+        self._quality_combo = QComboBox()
+        for label, value in (("Ask every time", "ask"),
+                             ("Best available", "best"),
+                             ("1080p", "1080"), ("720p", "720"),
+                             ("480p", "480")):
+            self._quality_combo.addItem(label, value)
+        self._quality_combo.setToolTip(
+            "Skip the quality dialog and use this setting for every download "
+            "(a link without that resolution falls back to the closest lower one)")
+        dl_form.addRow("Auto Quality:", self._quality_combo)
+
+        # HLS/DASH videos are split into fragments; downloading several at once
+        # is what makes long videos use the whole connection.
+        self._fragments_spin = QSpinBox()
+        self._fragments_spin.setRange(1, 16)
+        self._fragments_spin.setValue(4)
+        self._fragments_spin.setToolTip(
+            "Fragments downloaded in parallel for streaming formats "
+            "(1 = one at a time, slower but gentler on the server)")
+        dl_form.addRow("Parallel Fragments:", self._fragments_spin)
+
         self._speed_limit = QLineEdit()
         self._speed_limit.setPlaceholderText("0 = unlimited")
         dl_form.addRow("Global Speed Limit (KB/s):", self._speed_limit)
@@ -136,6 +159,8 @@ class SettingsPanel(QWidget):
             "speed_limit_kbs": self._speed_limit.text(),
             "per_task_limit_kbs": self._per_task_limit.text(),
             "theme": self._theme_combo.currentText().lower(),
+            "auto_quality": self._quality_combo.currentData() or "ask",
+            "concurrent_fragments": self._fragments_spin.value(),
         }
 
     def _on_save(self) -> None:
@@ -147,3 +172,5 @@ class SettingsPanel(QWidget):
         self._speed_limit.clear()
         self._per_task_limit.clear()
         self._theme_combo.setCurrentIndex(0)
+        self._quality_combo.setCurrentIndex(0)
+        self._fragments_spin.setValue(4)

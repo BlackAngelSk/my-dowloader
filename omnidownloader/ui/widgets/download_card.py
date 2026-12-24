@@ -122,13 +122,15 @@ class DownloadCard(QFrame):
         text_col.addWidget(self._sub)
         row1.addLayout(text_col, 1)
 
-        quality = str(self._job.metadata.get("quality_label", "") or "")
-        self._quality_badge = None
-        if quality:
-            self._quality_badge = QLabel(quality)
-            self._quality_badge.setObjectName("qualityPill")
-            self._quality_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            row1.addWidget(self._quality_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        # The quality is chosen *after* the card exists (the dialog opens when
+        # the job is dispatched), so the pill starts hidden and fills in on the
+        # first progress refresh — it used to be read here, before the user had
+        # picked anything, and therefore never appeared at all.
+        self._quality_badge = QLabel("")
+        self._quality_badge.setObjectName("qualityPill")
+        self._quality_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._quality_badge.setVisible(False)
+        row1.addWidget(self._quality_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._badge = QLabel("Queued")
         self._badge.setObjectName("pill")
@@ -274,6 +276,35 @@ class DownloadCard(QFrame):
             text = f"{text} · {note}"[:140]
         return text
 
+    def _quality_text(self) -> str:
+        """Badge text: what the file really is, else what was asked for.
+
+        ``actual_height`` is filled in by the media module from an ffprobe of
+        the finished file, so a completed card never claims a quality the file
+        does not have.
+        """
+        j = self._job
+        meta = j.metadata if isinstance(j.metadata, dict) else {}
+        if meta.get("quality_note"):
+            # "360p (asked 1080p)" — already the honest wording.
+            return str(meta.get("quality_label") or "")[:28]
+        try:
+            actual = int(meta.get("actual_height") or 0)
+        except (TypeError, ValueError):
+            actual = 0
+        if actual and j.state == DownloadState.COMPLETED:
+            return f"{actual}p"
+        return str(meta.get("quality_label") or "")[:28]
+
+    def _refresh_quality_badge(self) -> None:
+        badge = self._quality_badge
+        if badge is None:
+            return
+        text = self._quality_text()
+        if text != badge.text():
+            badge.setText(text)
+        badge.setVisible(bool(text))
+
     def _size_text(self, j) -> str:
         """``done / total`` line, using the size the quality dialog estimated."""
         if j.file_size > 0:
@@ -321,6 +352,7 @@ class DownloadCard(QFrame):
         self._percent.setText(f"{j.progress_percent:.0f}%")
         self._speed_lbl.setText(_fmt_speed(j.speed_bps))
         self._size_lbl.setText(self._size_text(j))
+        self._refresh_quality_badge()
 
         # A torrent that is waiting for peers has no ETA and no speed: the
         # module's status_note says what it is doing instead.

@@ -509,7 +509,8 @@ QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
     border-color: $accent;
 }
 QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled { color: $text_3; }
-QComboBox::drop-down { border: none; width: 22px; }
+QComboBox::drop-down { border: none; width: 24px; }
+$chevron_rule
 QComboBox QAbstractItemView {
     background-color: $surface_2;
     border: 1px solid $border_strong;
@@ -635,6 +636,51 @@ QFrame[HLine="true"] { background-color: $border; }
 """)
 
 
+def _chevron_png(color: str) -> str:
+    """Paint a small down-chevron PNG for QComboBox; return its path or "".
+
+    As soon as a QComboBox is styled, Qt stops drawing its native arrow, and
+    QSS cannot draw one on its own — so every dropdown in the app looked like a
+    plain text field.  Painting the arrow once (cached per colour, in the user
+    data dir) gives the stylesheet something real to point at, including in a
+    packaged build where no asset directory is shipped.
+    """
+    try:
+        from PyQt6.QtCore import QPointF, Qt
+        from PyQt6.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF
+        from PyQt6.QtWidgets import QApplication
+    except Exception:  # noqa: BLE001 - theming must never depend on Qt being up
+        return ""
+    if QApplication.instance() is None:
+        return ""
+    path = platform_utils.user_data_dir() / "ui" / f"chevron-{color.lstrip('#')}.png"
+    try:
+        if path.is_file():
+            return path.as_posix()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # 2x the display size so it stays crisp on HiDPI screens.
+        pixmap = QPixmap(24, 24)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            pen = QPen(QColor(color))
+            pen.setWidthF(2.2)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.drawPolyline(QPolygonF([QPointF(7.0, 10.0),
+                                            QPointF(12.0, 15.0),
+                                            QPointF(17.0, 10.0)]))
+        finally:
+            painter.end()
+        if not pixmap.save(str(path), "PNG"):
+            return ""
+    except Exception:  # noqa: BLE001
+        return ""
+    return path.as_posix() if path.is_file() else ""
+
+
 def generate_stylesheet(mode: str) -> str:
     """The full QSS for *mode* ("dark" or "light")."""
     colors = get_palette(mode)
@@ -642,4 +688,8 @@ def generate_stylesheet(mode: str) -> str:
 
     values = asdict(colors)
     values.pop("shadow", None)
+    chevron = _chevron_png(colors.text_3)
+    values["chevron_rule"] = (
+        f"QComboBox::down-arrow {{ image: url({chevron}); width: 11px; height: 11px; }}"
+        if chevron else "")
     return _STYLESHEET.safe_substitute(values)
