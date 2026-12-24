@@ -353,8 +353,11 @@ class MainWindow(QMainWindow):
         if result == FormatSelectionDialog.DialogCode.Accepted and dialog.result_data:
             self._dm.resolve_format(job_id, dialog.result_data)
         else:
-            # User cancelled — resolve with defaults so download proceeds
-            self._dm.resolve_format(job_id, {
+            # Cancelled: keep the dialog's own default selection (its "Best
+            # quality (Np)" row, which carries the height it promises) rather
+            # than a bare "any quality" selector — that one downloaded 360p
+            # while a 1080p stream was available, with nothing said about it.
+            self._dm.resolve_format(job_id, dict(dialog.result_data) or {
                 "format": "bv*+ba/b",
                 "quality_label": "Best",
                 "audio_only": False,

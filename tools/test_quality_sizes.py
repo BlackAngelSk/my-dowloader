@@ -134,13 +134,13 @@ def test_adaptive_rows() -> None:
           best[0] == 50 * MB + 1_200_000, f"{best[0]} bytes vs {50 * MB + 1_200_000}")
     check("the Best row is marked as an estimate", best[1] is True)
 
-    row_720 = dlg._row_cache["136+bestaudio/best"]
+    row_720 = dlg._row_cache["136+bestaudio/b[height=720]"]
     check("a 720p row adds the audio track to the video stream",
           row_720[0] == 25 * MB + 1_200_000, f"{row_720[0]} bytes")
     check("the estimate never shows less than the raw video size",
           all(sizes[0] >= 0 for sizes in dlg._row_cache.values()))
 
-    muxed = dlg._row_cache["18+bestaudio/best"]
+    muxed = dlg._row_cache["18/b[height=360]"]
     check("a muxed row is not charged for audio twice",
           muxed[0] == 8 * MB, f"{muxed[0]} bytes vs {8 * MB}")
 
@@ -154,10 +154,10 @@ def test_adaptive_rows() -> None:
     check("sizes are shown as estimates with a ≈",
           any("≈" in d for d in details), "; ".join(details))
     check("the quality ladder keeps its order",
-          labels[0].startswith("⚡ Best Quality") and "1080p" in labels[1]
+          labels[0].startswith("Best quality") and "1080p" in labels[1]
           and "720p" in labels[2], ", ".join(labels))
 
-    dlg._select_format("136+bestaudio/best")
+    dlg._select_format("136+bestaudio/b[height=720]")
     data = dlg.result_data
     check("the selection carries the estimated size for the card",
           data.get("estimated_size") == 25 * MB + 1_200_000,
@@ -193,15 +193,15 @@ def test_bitrate_only_rows() -> None:
     check("the row still shows a human-readable size", "≈" in detail and "MB" in detail,
           detail)
     check("a 1080p row is bigger than a 720p row",
-          dlg._row_cache["137+bestaudio/best"][0]
-          > dlg._row_cache["136+bestaudio/best"][0])
+          dlg._row_cache["137+bestaudio/b[height=1080]"][0]
+          > dlg._row_cache["136+bestaudio/b[height=720]"][0])
 
 
 def test_muxed_only_source() -> None:
     dlg = FormatSelectionDialog(META_MUXED_ONLY)
     check("muxed-only rows use their own size (no separate audio listed)",
-          dlg._row_cache["22+bestaudio/best"][0] == 25 * MB,
-          str(dlg._row_cache["22+bestaudio/best"][0]))
+          dlg._row_cache["22/b[height=720]"][0] == 25 * MB,
+          str(dlg._row_cache["22/b[height=720]"][0]))
     # The synthetic "extract the best audio" row has no stream of its own, so
     # its size comes from the best advertised bitrate × duration.
     check("the synthetic audio row is sized from the best bitrate",
@@ -287,12 +287,64 @@ def test_hls_variant_is_not_the_row() -> None:
           and sum("1080p —" in r for r in row_labels(dlg._video_list)) == 1,
           ", ".join(row_labels(dlg._video_list)))
     check("the 1080p row is the exact-size DASH stream, not the HLS one",
-          "137+bestaudio/best" in dlg._row_cache
-          and "96+bestaudio/best" not in dlg._row_cache,
+          "137+bestaudio/b[height=1080]" in dlg._row_cache
+          and not any(k.startswith("96") for k in dlg._row_cache),
           ", ".join(dlg._row_cache))
-    row = dlg._row_cache["137+bestaudio/best"]
+    row = dlg._row_cache["137+bestaudio/b[height=1080]"]
     check("its size is the 77 MB stream + audio, not the 119 MB figure",
           row[0] == 77 * MB + 3_400_000, f"{row[0]} bytes")
+
+
+def test_row_selectors_keep_the_height() -> None:
+    """Every row's fallback must preserve the resolution it advertises.
+
+    A bare ``/best`` let yt-dlp satisfy an unavailable 1080p format id with
+    format 18 (640x360) *and exit 0*, so "FullHD" silently produced 640x360.
+    """
+    dlg = FormatSelectionDialog(META_ADAPTIVE)
+    video_keys = [getattr(dlg._video_list.itemWidget(dlg._video_list.item(i)),
+                          "_emit_id", "")
+                  for i in range(dlg._video_list.count())]
+    check("no video row falls back to a bare /best",
+          bool(video_keys) and all(not k.endswith("/best") for k in video_keys),
+          ", ".join(video_keys))
+    check("an adaptive row pins its fallback to its own height",
+          "137+bestaudio/b[height=1080]" in dlg._row_cache, ", ".join(video_keys))
+
+    dlg._select_format("137+bestaudio/b[height=1080]")
+    check("selecting a 1080p row carries expected_height=1080",
+          dlg.result_data.get("expected_height") == 1080,
+          str(dlg.result_data.get("expected_height")))
+    # The default "Best quality (1080p)" row promises that height too.
+    dlg._select_format("bv*+ba/b")
+    check("the Best row promises the best advertised height",
+          dlg.result_data.get("expected_height") == 1080,
+          str(dlg.result_data.get("expected_height")))
+
+    muxed = FormatSelectionDialog(META_MUXED_ONLY)
+    check("a muxed row does not ask for a second audio stream",
+          "22/b[height=720]" in muxed._row_cache, ", ".join(muxed._row_cache))
+    muxed._select_format("22/b[height=720]")
+    check("a muxed row carries its height",
+          muxed.result_data.get("expected_height") == 720,
+          str(muxed.result_data.get("expected_height")))
+
+    audio = FormatSelectionDialog(META_ADAPTIVE)
+    audio._select_format("251/best", audio_only=True)
+    check("an audio row promises no video height",
+          audio.result_data.get("expected_height") == 0,
+          str(audio.result_data.get("expected_height")))
+
+
+def test_card_says_when_quality_was_lowered() -> None:
+    """A finished download that missed the promised quality must say so."""
+    job = DownloadJob(url="https://youtu.be/x", module=DownloadModule.MEDIA)
+    job.metadata.update({"quality_note": "1080p unavailable — downloaded 360p"})
+    job.state = DownloadState.COMPLETED
+    card = DownloadCard(job)
+    card.update_progress()
+    check("the card explains a reduced quality",
+          "1080p unavailable" in card._sub.text(), card._sub.text())
 
 
 def main() -> int:
@@ -305,7 +357,9 @@ def main() -> int:
     test_muxed_without_bitrate_is_honest()
     test_hls_variant_is_not_the_row()
     test_unknown_size_is_honest()
+    test_row_selectors_keep_the_height()
     test_download_card_shows_estimate()
+    test_card_says_when_quality_was_lowered()
 
     failures = [n for n, ok, _ in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failures)}/{len(RESULTS)} checks passed")

@@ -62,6 +62,11 @@ def is_linux() -> bool:
     return system() == LINUX
 
 
+def executable_name(name: str) -> str:
+    """The on-disk name of a tool: ``ffprobe.exe`` on Windows, else ``ffprobe``."""
+    return f"{name}.exe" if is_windows() else name
+
+
 def is_posix() -> bool:
     return os.name == "posix"
 

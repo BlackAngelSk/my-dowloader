@@ -265,7 +265,14 @@ class DownloadCard(QFrame):
         if not host and j.url.startswith("magnet:"):
             host = "torrent"
         parts = [p for p in (host, Path(j.file_path).parent.name if j.file_path else "") if p]
-        return " · ".join(parts) or j.url[:80]
+        text = " · ".join(parts) or j.url[:80]
+        # A finished download that could not deliver the resolution the quality
+        # dialog promised says so here — the badge is built once, at card
+        # creation, before the format is even chosen.
+        note = j.metadata.get("quality_note") if isinstance(j.metadata, dict) else None
+        if note:
+            text = f"{text} · {note}"[:140]
+        return text
 
     def _size_text(self, j) -> str:
         """``done / total`` line, using the size the quality dialog estimated."""

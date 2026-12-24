@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
@@ -125,6 +126,46 @@ _DL_PROGRESS_RE = re.compile(
 
 _SIZE_UNITS = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3, "TiB": 1024**4}
 _SPEED_UNITS = {"B/s": 1, "KiB/s": 1024, "MiB/s": 1024**2, "GiB/s": 1024**3, "TiB/s": 1024**4}
+
+#: ``[info] <id>: Downloading 1 format(s): 18`` — yt-dlp's own record of the
+#: streams it actually picked.  This is the only evidence that a selector was
+#: satisfied by its ``/`` fallback instead of the stream the user chose; the
+#: process still exits 0, so a 1080p request happily wrote 640x360.
+_DL_CHOSEN_RE = re.compile(r"Downloading \d+ format\(s\):\s*([\w.,+-]+)")
+
+
+def _parse_chosen_formats(line: str) -> list[str]:
+    """Format ids named by a ``Downloading N format(s): …`` line (else ``[]``)."""
+    match = _DL_CHOSEN_RE.search(line)
+    if not match:
+        return []
+    return [part for part in re.split(r"[+,]", match.group(1)) if part]
+
+
+def _selector_ids(selector: str) -> list[str]:
+    """Literal format ids in the *first* term of a yt-dlp selector.
+
+    ``"137+140/b[height=1080]"`` -> ``["137", "140"]``; expressions
+    (``bv*[height=1080]``) carry no id and are skipped.
+    """
+    ids: list[str] = []
+    for part in (selector or "").split("/")[0].split("+"):
+        part = part.strip()
+        if part and not any(ch in part for ch in "*[]<>=,"):
+            ids.append(part)
+    return ids
+
+
+def _height_selector(height: int) -> str:
+    """Selector that keeps a *requested height* across player clients.
+
+    yt-dlp treats ``/`` as "download whatever matches instead", so both
+    fallbacks here keep the height: a client with a reduced ladder then fails
+    loudly (and the caller moves to the next client) rather than quietly
+    returning 360p for a 1080p request.
+    """
+    return f"bv*[height={height}]+ba/b[height={height}]"
+
 
 
 def _parse_size_bytes(value: float, unit: str) -> int:
@@ -576,6 +617,8 @@ class MediaExtractor(BaseDownloaderModule):
 
         # Get the user's chosen format, or use universal best
         fmt = job.metadata.get("format", BEST_VIDEO_AUDIO)
+        # Height the quality dialog promised for that row (0 = it had none).
+        expected_height = int(job.metadata.get("expected_height") or 0)
 
         output_dir = Path(job.file_path).parent if job.file_path else Path.home()/"Downloads"/"OmniDownloader"
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -593,25 +636,44 @@ class MediaExtractor(BaseDownloaderModule):
             # request usually succeeds a second later.
             for attempt in range(2):
                 # The user's format_id was read with a *different* player client
-                # on a fallback attempt, so it may not exist there — widen to
-                # the universal selector instead of failing outright.  For an
-                # audio-only job that selector must stay audio-only, or the
-                # retry quietly downloads the whole video.
-                if idx == 0 and attempt == 0 and fmt:
-                    attempt_fmt = fmt
-                elif job.metadata.get("audio_only", False):
-                    attempt_fmt = BEST_AUDIO_ONLY
-                else:
-                    attempt_fmt = BEST_VIDEO_AUDIO
+                # on a fallback attempt, so it may not exist there.  The retry
+                # selector keeps the requested *height*: the universal
+                # ``bv*+ba/b`` quietly returns a 360p muxed stream when the high
+                # ladder is gone, which is how "FullHD" produced 640x360.
+                attempt_fmt = self._attempt_selector(fmt, expected_height, idx,
+                                                     attempt, audio_only)
                 cmd = self._build_download_cmd(job, client, attempt_fmt, ffmpeg_dir, output_tpl)
-                returncode, stderr_out = await self._stream_download(cmd, job, progress_callback)
+                returncode, stderr_out, chosen = await self._stream_download(
+                    cmd, job, progress_callback)
                 if returncode == 0:
-                    success = True
-                    break
+                    # Exit code 0 does not mean "the stream you asked for": a
+                    # ``/`` fallback satisfies it with anything.  Verify.
+                    produced = self._find_downloaded_file(output_dir, before)
+                    problem = self._quality_mismatch(produced, chosen,
+                                                     attempt_fmt, expected_height)
+                    if not problem:
+                        success = True
+                        break
+                    logger.warning(
+                        "yt-dlp exited 0 but delivered the wrong quality "
+                        "(player_client=%s, format=%s): %s — not accepting it",
+                        client, attempt_fmt, problem,
+                    )
+                    errors.append((client or "(default)", problem))
+                    self._discard_output(produced, before)
+                    self._cleanup_partial_downloads(output_dir)
+                    continue
 
                 last_err = stderr_out[:500]
                 errors.append((client or "(default)", last_err))
                 if not self._is_retryable_failure(last_err):
+                    break
+                # The same-client retry exists for YouTube's intermittent
+                # "SABR-only" answer on the first client.  Every later client is
+                # already being asked with the height selector, so repeating it
+                # there just doubles the wait.
+                if attempt == 0 and idx > 0:
+                    self._cleanup_partial_downloads(output_dir)
                     break
                 logger.warning(
                     "yt-dlp download failed with player_client=%s (%s) — %s",
@@ -623,10 +685,46 @@ class MediaExtractor(BaseDownloaderModule):
             if success:
                 if client:
                     self._yt_client = client
-                last_err = ""
                 break
             if client is None:
                 break
+
+        if not success and expected_height:
+            # No client served the requested height (a reduced ladder, a
+            # PO-token gate, or the video simply tops out lower today).  Take
+            # the best there is instead of failing — but pick the client whose
+            # *live* ladder is richest and record the drop on the job: guessing
+            # the client handed back 360p while another one still had 1080p,
+            # and a silent quality drop is the bug this whole block exists for.
+            job.metadata["status_note"] = (f"{expected_height}p unavailable — "
+                                           "best quality instead")
+            best_client, best_height = await self._client_with_best_ladder(
+                job.url, candidates)
+            logger.warning(
+                "No player client serves %sp for %s — downloading the best "
+                "available quality instead (player_client=%s advertises %sp)",
+                expected_height, job.url, best_client, best_height,
+            )
+            order = [best_client] + [c for c in candidates if c != best_client]
+            for fb_client in order:
+                cmd = self._build_download_cmd(job, fb_client, BEST_VIDEO_AUDIO,
+                                               ffmpeg_dir, output_tpl)
+                returncode, stderr_out, chosen = await self._stream_download(
+                    cmd, job, progress_callback)
+                if returncode == 0:
+                    produced = self._find_downloaded_file(output_dir, before)
+                    got = self._probe_height(produced) if produced else 0
+                    note = (f"{expected_height}p unavailable — downloaded {got}p"
+                            if got else
+                            f"{expected_height}p unavailable — downloaded the best quality")
+                    job.metadata["quality_note"] = note
+                    job.metadata["quality_label"] = (
+                        f"{got}p (asked {expected_height}p)" if got else "Best available")
+                    job.metadata.pop("status_note", None)
+                    success = True
+                    break
+                errors.append((fb_client or "(default)", stderr_out[:500]))
+                self._cleanup_partial_downloads(output_dir)
 
         self._cancel_events.pop(job.id, None)
         if not success:
@@ -696,12 +794,138 @@ class MediaExtractor(BaseDownloaderModule):
         cmd.append(job.url)
         return cmd
 
+    async def _client_with_best_ladder(self, url: str,
+                                       candidates: tuple[str | None, ...]
+                                       ) -> tuple[str | None, int]:
+        """The candidate client whose live ladder reaches highest.
+
+        Only used when the requested height is gone everywhere: blindly using
+        the first client handed back 360p while another one still had 1080p.
+        A ladder probe costs a metadata call, not a download.
+        """
+        fallback: str | None = candidates[0] if candidates else None
+        best: tuple[str | None, int] = (fallback, 0)
+        for cand in candidates:
+            try:
+                meta = self._video_metadata(await self._dump_json(url, client=cand))
+            except Exception as exc:  # noqa: BLE001 - a dead client is just skipped
+                logger.debug("Ladder probe with player_client=%s failed: %s", cand, exc)
+                continue
+            height = int(meta.get("max_height") or 0)
+            if height > best[1]:
+                best = (cand, height)
+        return best
+
+    @staticmethod
+    def _attempt_selector(fmt: str, expected_height: int, idx: int,
+                          attempt: int, audio_only: bool) -> str:
+        """The ``-f`` value for one download attempt.
+
+        The dialog's exact format id only exists on the player client that
+        listed it, so every later attempt uses a *height* selector instead of
+        the universal ``bv*+ba/b`` — the universal one silently returns a 360p
+        muxed stream when the high ladder is missing from that client.
+
+        An audio-only retry must stay audio-only, or it downloads the whole
+        video.
+        """
+        if audio_only:
+            return fmt if (idx == 0 and attempt == 0 and fmt) else BEST_AUDIO_ONLY
+        if idx == 0 and attempt == 0 and fmt:
+            return fmt
+        if expected_height > 0:
+            return _height_selector(expected_height)
+        return BEST_VIDEO_AUDIO
+
+    def _quality_mismatch(self, produced: str, chosen: list[str],
+                          selector: str, expected_height: int) -> str:
+        """Why *produced* is not the quality the dialog promised.
+
+        Empty string means "this is what was asked for".  yt-dlp exits 0 when
+        its ``/`` fallback satisfies a selector, so the only evidence is the
+        pixel height of the file on disk and the format list yt-dlp logged.
+        """
+        if expected_height <= 0:
+            return ""
+        got = self._probe_height(produced) if produced else 0
+        if got:
+            if got < expected_height:
+                return f"requested {expected_height}p, got {got}p"
+            return ""
+        # No ffprobe: fall back to the ids yt-dlp said it downloaded.
+        wanted = [i for i in _selector_ids(selector) if i.isdigit()]
+        missing = [i for i in wanted if chosen and i not in chosen]
+        if missing:
+            return (f"requested {expected_height}p, yt-dlp downloaded "
+                    f"{', '.join(chosen)} instead")
+        return ""
+
+    def _probe_height(self, path: str) -> int:
+        """Pixel height of the first video stream in *path* (0 if unknown)."""
+        if not path:
+            return 0
+        exe = self._find_tool("ffprobe")
+        if not exe:
+            return 0
+        try:
+            out = subprocess.run(
+                [exe, "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=height", "-of", "csv=p=0", path],
+                capture_output=True, text=True, timeout=30,
+                **platform_utils.subprocess_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("ffprobe failed for %s: %s", path, exc)
+            return 0
+        try:
+            return int((out.stdout or "").strip().splitlines()[0])
+        except (ValueError, IndexError):
+            return 0
+
+    def _find_tool(self, name: str) -> str:
+        """Locate *name* beside the configured ffmpeg, else on ``PATH``."""
+        exe = platform_utils.executable_name(name)
+        wanted = {exe, name}
+        candidates: list[Path] = []
+        base = Path(self._ffmpeg) if self._ffmpeg else None
+        if base is not None:
+            for parent in (base.parent, base):
+                for candidate_name in wanted:
+                    candidates.append(parent / candidate_name)
+        for cand in candidates:
+            try:
+                if cand.is_file():
+                    return str(cand)
+            except OSError:
+                continue
+        for candidate_name in wanted:
+            found = shutil.which(candidate_name)
+            if found:
+                return found
+        return ""
+
+    @staticmethod
+    def _discard_output(path: str, before: set[str]) -> None:
+        """Delete a file this attempt created — never a pre-existing one."""
+        if not path:
+            return
+        p = Path(path)
+        if p.name in before:
+            return
+        try:
+            p.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.debug("Could not discard %s: %s", p, exc)
+
     async def _stream_download(self, cmd: list[str], job,
-                              progress_callback=None) -> tuple[int, str]:
+                              progress_callback=None) -> tuple[int, str, list[str]]:
         """Run *cmd*, streaming progress into *job*.
 
-        Returns ``(returncode, stderr_text)``.
+        Returns ``(returncode, stderr_text, chosen_format_ids)``.  The ids are
+        what yt-dlp says it actually downloaded (``Downloading 1 format(s): …``)
+        — the caller uses them to notice a silent quality fallback.
         """
+
         proc = await asyncio.create_subprocess_exec(
             *cmd, **platform_utils.subprocess_kwargs(),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -716,6 +940,7 @@ class MediaExtractor(BaseDownloaderModule):
         stderr_task = asyncio.create_task(_drain(proc.stderr))
         # Publish the process so pause/resume can signal it.
         self._procs[job.id] = proc
+        chosen: list[str] = []
         try:
             if proc.stdout:
                 async for line in proc.stdout:
@@ -726,6 +951,9 @@ class MediaExtractor(BaseDownloaderModule):
                         await proc.wait()
                         raise asyncio.CancelledError()
                     text = line.decode(errors="replace").strip()
+                    picked = _parse_chosen_formats(text)
+                    if picked:
+                        chosen = picked
                     self._handle_progress_line(job, text, progress_callback)
             returncode = await proc.wait()
             stderr_out = (await stderr_task).decode(errors="replace")
@@ -735,7 +963,7 @@ class MediaExtractor(BaseDownloaderModule):
         finally:
             if self._procs.get(job.id) is proc:
                 self._procs.pop(job.id, None)
-        return returncode, stderr_out
+        return returncode, stderr_out, chosen
 
     @staticmethod
     def _handle_progress_line(job, text: str, progress_callback=None) -> None:

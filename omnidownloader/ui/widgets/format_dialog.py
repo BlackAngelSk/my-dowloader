@@ -260,6 +260,8 @@ class FormatSelectionDialog(QDialog):
         self._audio_size: int = 0
         #: emit-id -> (bytes, is_estimate, breakdown note) for the summary line.
         self._row_cache: dict[str, tuple[int, bool, str]] = {}
+        #: emit-id -> the resolution that row promises (0 = audio / unknown).
+        self._row_height: dict[str, int] = {}
         self._summary_lbl: Optional[QLabel] = None
         self._thumb_label = None
         self._thumb_thread: Optional[threading.Thread] = None
@@ -451,8 +453,8 @@ class FormatSelectionDialog(QDialog):
                                   format_id="bv*+ba/b",
                                   label_override=f"Best quality ({best.height}p)")
             for entry in video_formats:
-                fmt_str = f"{entry.format_id}+bestaudio/best"
-                self._add_format_item(self._video_list, entry, format_id=fmt_str)
+                self._add_format_item(self._video_list, entry,
+                                      format_id=self._row_selector(entry))
         else:
             self._tabs.setTabEnabled(0, False)
             self._add_empty_state(self._video_list, "No video stream in this link.")
@@ -567,11 +569,36 @@ class FormatSelectionDialog(QDialog):
         lst.addItem(item)
         lst.setItemWidget(item, label)
 
+    def _row_selector(self, entry: FormatEntry) -> str:
+        """yt-dlp ``-f`` value for *entry*'s row.
+
+        Every fallback keeps the row's height.  A bare ``/best`` was how a
+        "FullHD" selection produced 640x360: when the exact format id is not
+        available on the player client that ends up serving the download,
+        yt-dlp satisfies ``/best`` with the lowest muxed stream and exits 0, so
+        the download looked successful at the wrong resolution.  With a
+        height-constrained fallback it fails loudly instead, and the media
+        module retries another client at the requested height.
+        """
+        if not entry.is_video or entry.height <= 0:
+            return f"{entry.format_id}+bestaudio/best"
+        muxed = entry.acodec not in ("none", "")
+        tail = f"b[height={entry.height}]"
+        if muxed:
+            # Audio is already inside this stream — asking for +bestaudio
+            # would download and mux a second copy of it.
+            return f"{entry.format_id}/{tail}"
+        return f"{entry.format_id}+bestaudio/{tail}"
+
     def _add_format_item(self, lst: QListWidget, entry: FormatEntry,
                          is_default: bool = False, format_id: str = "",
                          label_override: str = "", audio_only: bool = False) -> None:
         item = QListWidgetItem(lst)
         fid = format_id or entry.format_id
+        # Remember the resolution this row promises: the media module compares
+        # it with what yt-dlp actually wrote, so a silent fallback to 360p can
+        # never be reported as a 1080p download.
+        self._row_height[fid] = entry.height if entry.is_video else 0
         total, is_est, note = self._total_size(entry)
         # Cache before selecting: _select_format reads it for the summary line
         # (and the default row is selected from right here).
@@ -628,6 +655,10 @@ class FormatSelectionDialog(QDialog):
             "audio_only": audio_only,
             "audio_format": "bestaudio",
             "audio_format_ext": "",
+            # The resolution this row promised.  The media module refuses to
+            # accept a lower one, so a silent 360p fallback cannot be reported
+            # as a successful 1080p download.
+            "expected_height": self._row_height.get(format_id, 0),
             # Carried on the job so the download card can show the expected
             # size until yt-dlp reports the real one.
             "estimated_size": total,

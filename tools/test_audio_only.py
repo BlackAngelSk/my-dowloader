@@ -99,7 +99,8 @@ async def test_dialog_for_video(ex: MediaExtractor) -> None:
     target_row = None
     for i in range(1, dlg._audio_list.count()):
         widget = dlg._audio_list.itemWidget(dlg._audio_list.item(i))
-        if widget is not None:
+        # An empty list holds a placeholder QLabel, which has no .selected.
+        if widget is not None and hasattr(widget, "selected"):
             target_row = (i, widget)
             break
     ok = False
