@@ -424,6 +424,11 @@ def install_hint(tool: str) -> str:
             MACOS: "brew install aria2",
             LINUX: "sudo pacman -S aria2  (or: sudo apt install aria2)",
         },
+        "deno": {
+            WINDOWS: "winget install DenoLand.Deno",
+            MACOS: "brew install deno",
+            LINUX: "sudo pacman -S deno  (or: curl -fsSL https://deno.land/install.sh | sh)",
+        },
         "git": {
             WINDOWS: "winget install Git.Git",
             MACOS: "brew install git",

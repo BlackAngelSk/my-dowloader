@@ -417,6 +417,8 @@ class DownloadManager(QObject):
 
         # For media jobs: extract metadata first, then request format selection
         if job.module == DownloadModule.MEDIA:
+            from omnidownloader.modules.media_extractor import MediaExtractor
+
             job.state = DownloadState.EXTRACTING
             self.job_state_changed.emit(job.id, job.state.value)
             try:
@@ -424,6 +426,19 @@ class DownloadManager(QObject):
                 job.metadata.update(meta)
                 job.file_name = meta.get("title", "Unknown")
             except Exception as exc:
+                # A definitive cause (DRM-only, private, no JavaScript runtime)
+                # is not something start_download can fix: falling through made
+                # it retry every player client for another 40 s and then report
+                # the first client's generic error instead of the real reason.
+                if MediaExtractor.is_fatal_error(str(exc)):
+                    logger.error("Metadata extraction failed for %s: %s", job.id, exc)
+                    job.state = DownloadState.FAILED
+                    job.error_message = str(exc)
+                    self.job_state_changed.emit(job.id, job.state.value)
+                    # Same cleanup the normal failure path does in its finally.
+                    self._bw_manager.remove_task_limiter(job.id)
+                    self._rebalance_bandwidth()
+                    return
                 logger.exception("Metadata extraction failed for %s: %s", job.id, exc)
                 # Fall through with defaults — start_download will handle it
                 job.metadata.setdefault("formats", [])

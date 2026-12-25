@@ -52,6 +52,25 @@ ARIA2_PINNED_URL = (
 )
 ARIA2_WIN_ASSET_RE = re.compile(r"win-64bit.*\.zip$", re.IGNORECASE)
 
+#: JavaScript runtime for yt-dlp.  Since the 2025 EJS change, YouTube's
+#: "n" challenge signature is computed in JavaScript: with no runtime present
+#: every format is dropped as unusable ("n challenge solving failed") and every
+#: player client answers "Requested format is not available" — which is what a
+#: Windows install with a perfectly good yt-dlp reported, next to "This video is
+#: DRM protected" whenever the only surviving streams happened to be DRM.
+#: yt-dlp only enables ``deno`` by default and only looks on PATH, so a managed
+#: copy in ``deps/`` has to be passed with ``--js-runtimes``.
+JS_RUNTIME_NAMES: tuple[str, ...] = ("deno", "node", "bun", "quickjs")
+DENO_RELEASE = "https://github.com/denoland/deno/releases/latest/download"
+_DENO_URLS = {
+    ("Linux", "x86_64"): f"{DENO_RELEASE}/deno-x86_64-unknown-linux-gnu.zip",
+    ("Linux", "arm64"): f"{DENO_RELEASE}/deno-aarch64-unknown-linux-gnu.zip",
+    ("Darwin", "x86_64"): f"{DENO_RELEASE}/deno-x86_64-apple-darwin.zip",
+    ("Darwin", "arm64"): f"{DENO_RELEASE}/deno-aarch64-apple-darwin.zip",
+    ("Windows", "x86_64"): f"{DENO_RELEASE}/deno-x86_64-pc-windows-msvc.zip",
+    ("Windows", "arm64"): f"{DENO_RELEASE}/deno-aarch64-pc-windows-msvc.zip",
+}
+
 #: ffmpeg archives, per platform.  Values are lists of ``(url, archive_kind,
 #: binaries)``: macOS ships ffmpeg and ffprobe as *separate* zip files, Linux
 #: and Windows ship both inside one archive.  The "getrelease" URLs redirect to
@@ -118,7 +137,8 @@ class DependencyManager:
         Errors for individual tools are logged but do not prevent the other
         from being downloaded.
         """
-        wanted = [("yt-dlp", self.ensure_ytdlp), ("ffmpeg", self.ensure_ffmpeg)]
+        wanted = [("yt-dlp", self.ensure_ytdlp), ("ffmpeg", self.ensure_ffmpeg),
+                  ("deno", self.ensure_js_runtime)]
         if self._system == platform_utils.WINDOWS:
             wanted.append(("aria2c", self.ensure_aria2c))
 
@@ -537,6 +557,75 @@ class DependencyManager:
             )
         return extracted
 
+    # ── JavaScript runtime (yt-dlp cannot decode YouTube without one) ──
+
+    def find_js_runtime(self) -> tuple[str, str]:
+        """``(name, path)`` of a JavaScript runtime yt-dlp can drive, or ``("", "")``.
+
+        Order: the managed deno in ``deps/`` first (downloaded here), then any
+        supported runtime on PATH.  yt-dlp enables only ``deno`` by default, so
+        a ``node``/``bun`` found here is useless unless it is passed back with
+        ``--js-runtimes``.
+        """
+        managed = self._deps_dir / self._binary_name("deno")
+        if self._is_real_binary(managed) and self._runs(str(managed)):
+            return "deno", str(managed)
+        for name in JS_RUNTIME_NAMES:
+            found = shutil.which(name)
+            if found and self._runs(found):
+                return name, found
+        return "", ""
+
+    @property
+    def js_runtime_path(self) -> str:
+        """Path to any usable JavaScript runtime, or ``""``."""
+        return self.find_js_runtime()[1]
+
+    async def ensure_js_runtime(self) -> str:
+        """Make a JavaScript runtime available, downloading deno if necessary.
+
+        yt-dlp has to solve YouTube's "n" signature challenge in JavaScript.
+        With no runtime it drops every format ("n challenge solving failed")
+        and each player client then answers "Requested format is not available"
+        — the app looks broken while yt-dlp itself is fine.  The official deno
+        release is a single portable binary, so it installs like aria2c.
+        """
+        name, path = self.find_js_runtime()
+        if path:
+            logger.info("%s found at %s", name, path)
+            return path
+
+        url = self._deno_url()
+        if not url:
+            raise OSError(
+                f"No deno build for {platform_utils.describe()} — "
+                + platform_utils.install_hint("deno")
+            )
+        logger.info("Downloading deno (JavaScript runtime) for %s %s…",
+                    self._system, platform_utils.arch())
+        archive = self._deps_dir / "deno-dl.zip"
+        try:
+            await self._download_file(url, archive)
+            self._extract_named(archive, (self._binary_name("deno"),))
+        finally:
+            archive.unlink(missing_ok=True)
+
+        dest = self._deps_dir / self._binary_name("deno")
+        if not self._runs(str(dest)):
+            raise OSError(
+                f"The deno archive from {url} did not contain a usable binary"
+            )
+        logger.info("deno installed at %s", dest)
+        return str(dest)
+
+    def _deno_url(self) -> str:
+        """The deno asset matching this platform *and* CPU architecture."""
+        return (
+            _DENO_URLS.get((self._system, platform_utils.arch()))
+            or _DENO_URLS.get((self._system, "x86_64"))
+            or ""
+        )
+
     def optional_status(self) -> dict[str, bool]:
         """Per-tool availability for tools that are not required on every OS."""
         return {"aria2c": bool(self.aria2c_path)}
@@ -690,4 +779,7 @@ class DependencyManager:
         return {
             "yt-dlp": self.ytdlp_available(),
             "ffmpeg": bool(self.find_ffmpeg_binary()),
+            # Not a downloader, but YouTube downloads silently produce nothing
+            # usable without it — reported so the launcher can install it.
+            "js-runtime": bool(self.js_runtime_path),
         }

@@ -17,6 +17,10 @@ import sys
 
 from omnidownloader.services.dependency_manager import DependencyManager
 
+#: ``check_all`` reports a capability (``js-runtime``), the installer looks up
+#: an installable tool (``deno``) — map one to the other for the hint text.
+_HINT_KEYS = {"js-runtime": "deno"}
+
 
 def _report(deps: DependencyManager) -> tuple[dict[str, bool], dict[str, str]]:
     """Current status of every managed tool, plus the paths where found."""
@@ -24,6 +28,7 @@ def _report(deps: DependencyManager) -> tuple[dict[str, bool], dict[str, str]]:
     paths = {
         "yt-dlp": deps.ytdlp_path,
         "ffmpeg": deps.ffmpeg_path,
+        "js-runtime": deps.js_runtime_path,
     }
     status.update(deps.optional_status())
     paths["aria2c"] = deps.aria2c_path
@@ -34,6 +39,10 @@ async def _install(deps: DependencyManager, quiet: bool) -> int:
     for name, coro in (
         ("yt-dlp", deps.ensure_ytdlp),
         ("ffmpeg", deps.ensure_ffmpeg),
+        # yt-dlp cannot solve YouTube's JavaScript challenge without a runtime,
+        # and the failure looks like "Requested format is not available" on
+        # every player client — a fresh install must not start out broken.
+        ("js-runtime (deno)", deps.ensure_js_runtime),
     ):
         print(f"{name}: checking…", flush=True)
         try:
@@ -57,7 +66,9 @@ async def _install(deps: DependencyManager, quiet: bool) -> int:
     status, paths = _report(deps)
     # aria2c is only managed on Windows; there it is the sole torrent backend,
     # so its absence is a real failure, while on Linux/macOS it is a package.
-    required = ["yt-dlp", "ffmpeg"]
+    # The JavaScript runtime is required everywhere: without it no YouTube link
+    # can be downloaded at all.
+    required = ["yt-dlp", "ffmpeg", "js-runtime"]
     if platform_utils.system() == platform_utils.WINDOWS:
         required.append("aria2c")
 
@@ -69,7 +80,8 @@ async def _install(deps: DependencyManager, quiet: bool) -> int:
             flush=True,
         )
         for name in required_missing:
-            print(f"  {name}: {platform_utils.install_hint(name)}", flush=True)
+            print(f"  {name}: {platform_utils.install_hint(_HINT_KEYS.get(name, name))}",
+                  flush=True)
         return 1
 
     if not quiet:
@@ -77,7 +89,8 @@ async def _install(deps: DependencyManager, quiet: bool) -> int:
             mark = "ok" if ok else "missing"
             print(f"{name:8s} {mark:8s} {paths.get(name, '')}", flush=True)
             if not ok:
-                print(f"         optional here — {platform_utils.install_hint(name)}",
+                print(f"         optional here — "
+                      f"{platform_utils.install_hint(_HINT_KEYS.get(name, name))}",
                       flush=True)
     print("All dependencies are ready.", flush=True)
     return 0
@@ -101,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
         status, paths = _report(deps)
         for name, ok in status.items():
             print(f"{name:8s} {'ok' if ok else 'missing':8s} {paths.get(name, '')}")
-        return 0 if all(status.get(n) for n in ("yt-dlp", "ffmpeg")) else 1
+        return 0 if all(status.get(n) for n in ("yt-dlp", "ffmpeg", "js-runtime")) else 1
 
     try:
         return asyncio.run(_install(deps, args.quiet))

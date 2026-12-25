@@ -64,7 +64,7 @@ omnidownloader/
 └── services/
     ├── clipboard_monitor.py   # Clipboard URL detection
     ├── config_store.py        # Settings + history persistence
-    ├── dependency_manager.py  # Auto-download/update yt-dlp, ffmpeg
+    ├── dependency_manager.py  # Auto-download/update yt-dlp, ffmpeg, deno
     └── plugin_loader.py       # Dynamic module discovery
 ```
 
@@ -97,6 +97,8 @@ is how the design was reviewed — no mock-up drift.
 - aiohttp
 - yt-dlp (system or auto-downloaded)
 - ffmpeg (system or auto-downloaded)
+- a JavaScript runtime — deno, node or bun (auto-downloaded: yt-dlp cannot
+  decode YouTube's streams without one)
 - aria2c or python-libtorrent (optional, torrent support)
 - tor (optional, anonymity features)
 
@@ -124,14 +126,14 @@ python -m omnidownloader --diagnose # verify this machine can download
 
 On Windows you can skip all of the manual steps: `start.bat` creates `.venv`,
 installs `requirements.txt`, re-installs it whenever that file changes (or `pip`
-is missing), installs the managed tools (`yt-dlp`, `ffmpeg`, and `aria2c` for
+is missing), installs the managed tools (`yt-dlp`, `ffmpeg`, `deno` and `aria2c` for
 torrents) and then launches the app — a plain clone plus a double click is
 enough. `run.sh` does the same on Linux/macOS.
 
 The tool installer is also available on its own:
 
 ```bash
-python -m omnidownloader --install-deps          # install yt-dlp/ffmpeg (+ aria2c on Windows)
+python -m omnidownloader --install-deps          # install yt-dlp/ffmpeg/deno (+ aria2c on Windows)
 python -m omnidownloader --install-deps --check  # report only, download nothing
 ```
 
@@ -140,13 +142,16 @@ Optional tools per platform:
 ```
 ffmpeg    Linux: sudo pacman -S ffmpeg   macOS: brew install ffmpeg   Windows: winget install Gyan.FFmpeg
 yt-dlp    Linux: pipx install yt-dlp     macOS: brew install yt-dlp   Windows: winget install yt-dlp.yt-dlp
+deno      Linux: sudo pacman -S deno      macOS: brew install deno     Windows: winget install DenoLand.Deno
 torrents  Linux: sudo pacman -S aria2    macOS: brew install aria2    Windows: winget install aria2.aria2
 tor       Linux: sudo pacman -S tor      macOS: brew install tor      Windows: Tor Expert Bundle
 ```
 
-The app downloads and unpacks yt-dlp and ffmpeg itself if they are missing
-(including the right CPU architecture — arm64 builds on Apple silicon and
-Raspberry Pi), and keeps yt-dlp up to date.
+The app downloads and unpacks yt-dlp, ffmpeg and deno itself if they are
+missing (including the right CPU architecture — arm64 builds on Apple silicon
+and Raspberry Pi), and keeps yt-dlp up to date.  deno is not optional: yt-dlp
+solves YouTube's JavaScript challenge with it, and without one every download
+fails with "Requested format is not available".
 
 ## Download engine
 
@@ -185,7 +190,7 @@ python -m omnidownloader --diagnose    # check dependencies + generation
 ```
 
 Where things are stored: `~/.omnidownloader/` holds `config.json`,
-`history.json`, `plugins/`, `deps/` (managed yt-dlp + ffmpeg), `tor/` and
+`history.json`, `plugins/`, `deps/` (managed yt-dlp, ffmpeg, deno), `tor/` and
 `logs/`.  One location on every platform; override it with the
 `OMNI_DOWNLOADER_HOME` environment variable.  `OMNI_TOR_PATH` and
 `OMNI_ARIA2C_PATH` point the app at non-standard binaries.

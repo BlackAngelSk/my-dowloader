@@ -210,6 +210,12 @@ def main() -> None:
                 for mod in modules:
                     if isinstance(mod, MediaExtractor):
                         mod._ffmpeg = paths["ffmpeg"]
+            for mod in modules:
+                if isinstance(mod, MediaExtractor):
+                    # A freshly installed deno is not on PATH, so yt-dlp has to
+                    # be told where it is or YouTube downloads stay broken.
+                    name, runtime = deps.find_js_runtime()
+                    mod.set_js_runtime(name, runtime)
             missing = [n for n, ok in deps.check_all().items() if not ok]
             if not missing:
                 logger.info("All dependencies are ready.")
@@ -237,6 +243,10 @@ def main() -> None:
         if isinstance(mod, MediaExtractor):
             mod._ytdlp = deps.ytdlp_path
             mod._ffmpeg = deps.ffmpeg_path
+            # yt-dlp only enables deno and only searches PATH: without this a
+            # managed deno in deps/ is invisible and YouTube downloads fail.
+            name, runtime = deps.find_js_runtime()
+            mod.set_js_runtime(name, runtime)
             mod.set_speed_limits(_kbs_to_bps(saved.get("speed_limit_kbs")),
                                  _kbs_to_bps(saved.get("per_task_limit_kbs")))
             mod.set_concurrent_fragments(saved.get("concurrent_fragments", 4))

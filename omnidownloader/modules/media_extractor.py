@@ -105,6 +105,66 @@ _RETRYABLE_YTDLP_MARKERS: tuple[str, ...] = (
     "player response",
 )
 
+#: Failures that no other player client can fix.  Retrying every client on one
+#: of these cost 40 s of a user's time and then reported a misleading first
+#: error ("Requested format is not available"), so they end the chain instead.
+_FATAL_YTDLP_MARKERS: tuple[str, ...] = (
+    "drm protected",
+    "n challenge solving failed",
+    "javascript runtime",
+    "private video",
+    "video unavailable",
+    "video is unavailable",
+    "this video is not available",
+    "removed by the uploader",
+    "members-only",
+    "join this channel",
+    "confirm your age",
+    "not available in your country",
+    "unsupported url",
+)
+
+#: Cause -> the sentence the user actually needs.  yt-dlp's own text is written
+#: for people who read its source ("Requested format is not available" says
+#: nothing about *why*, and ``--no-warnings`` used to hide the warning that did).
+_FAILURE_EXPLANATIONS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (
+        ("n challenge solving failed", "javascript runtime", "ejs", "deno"),
+        "YouTube needs a JavaScript runtime to sign its streams and none was "
+        "found. Install it with start.bat / ./start.sh (or: python -m "
+        "omnidownloader --install-deps) — OmniDownloader downloads deno itself.",
+    ),
+    (
+        ("drm protected",),
+        "YouTube only serves this video as DRM-protected streams, so no "
+        "downloader can save it (common for rented, paid or music-licensed "
+        "content).",
+    ),
+    (
+        ("private video",),
+        "This video is private — only its owner can watch or download it.",
+    ),
+    (
+        ("members-only", "join this channel"),
+        "This video is members-only: YouTube requires the channel membership "
+        "on a signed-in account, which yt-dlp does not have here.",
+    ),
+    (
+        ("confirm your age",),
+        "YouTube wants an age-verified signed-in account for this video, which "
+        "yt-dlp does not have here.",
+    ),
+    (
+        ("not available in your country",),
+        "YouTube blocks this video in your country.",
+    ),
+    (
+        ("removed by the uploader", "video unavailable", "video is unavailable",
+         "this video is not available"),
+        "YouTube says this video does not exist (removed or the link is wrong).",
+    ),
+)
+
 _PARTIAL_SUFFIXES = (".part", ".ytdl", ".temp")
 
 
@@ -170,6 +230,17 @@ def _height_selector(height: int) -> str:
 
 
 
+def _js_runtime_spec(name: str, path: str) -> list[str]:
+    """``--js-runtimes`` pair for a runtime yt-dlp would not find by itself.
+
+    The *folder* is passed rather than the binary, because the separator in
+    ``RUNTIME:PATH`` is a colon and a Windows path starts with ``C:``.
+    """
+    if not path:
+        return []
+    return ["--js-runtimes", f"{name or 'deno'}:{Path(path).parent}"]
+
+
 def _parse_size_bytes(value: float, unit: str) -> int:
     """Convert a size value + unit to bytes."""
     return int(value * _SIZE_UNITS.get(unit, 1))
@@ -221,6 +292,43 @@ class MediaExtractor(BaseDownloaderModule):
         self._task_rate: float = 0.0
         #: Parallel fragments per download (1 disables the flag entirely).
         self._concurrent_fragments: int = self.DEFAULT_CONCURRENT_FRAGMENTS
+        #: JavaScript runtime for yt-dlp, as ``(name, binary path)``.  Empty
+        #: until resolved: yt-dlp's own default (deno on PATH) cannot see a
+        #: managed copy in ``deps/``.
+        self._js_runtime_name: str = ""
+        self._js_runtime_path: str = ""
+
+    def set_js_runtime(self, name: str = "", path: str = "") -> None:
+        """Tell yt-dlp which JavaScript runtime to use for YouTube.
+
+        Passed as ``--js-runtimes <name>:<dir>``: yt-dlp enables only deno and
+        only searches PATH, so a deno downloaded into ``deps/`` (or a node the
+        user happens to have) is invisible to it otherwise.
+        """
+        self._js_runtime_name = name or ("deno" if path else "")
+        self._js_runtime_path = path or ""
+
+    def _js_runtime_args(self) -> list[str]:
+        """``--js-runtimes`` pair for the configured runtime (``[]`` if none)."""
+        return _js_runtime_spec(self._js_runtime_name, self._js_runtime_path)
+
+    def _resolve_js_runtime(self) -> None:
+        """Find a JavaScript runtime once, when nothing wired one in.
+
+        The GUI calls :meth:`set_js_runtime` at startup; headless runs
+        (``--diagnose``, the test harness, a module built by hand) would
+        otherwise download YouTube's streams with no runtime at all.
+        """
+        if self._js_runtime_path:
+            return
+        try:
+            name, path = DependencyManager().find_js_runtime()
+        except Exception as exc:  # noqa: BLE001 - never block a download on this
+            logger.debug("Could not look for a JavaScript runtime: %s", exc)
+            return
+        if path:
+            logger.info("Using %s at %s as yt-dlp's JavaScript runtime", name, path)
+            self._js_runtime_name, self._js_runtime_path = name, path
 
     def set_speed_limits(self, global_bps: float = 0.0,
                          task_bps: float = 0.0) -> None:
@@ -242,6 +350,8 @@ class MediaExtractor(BaseDownloaderModule):
         Returns the (possibly updated) path to the yt-dlp binary.
         Raises ``RuntimeError`` if the binary cannot be obtained.
         """
+        # Whatever runs yt-dlp also needs a JavaScript runtime for YouTube.
+        self._resolve_js_runtime()
         # Check if the path points to an existing file
         if Path(self._ytdlp).exists():
             return self._ytdlp
@@ -296,11 +406,62 @@ class MediaExtractor(BaseDownloaderModule):
         return any(marker in low for marker in _RETRYABLE_YTDLP_MARKERS)
 
     @staticmethod
-    def _append_youtube_args(cmd: list[str], url: str, client: str | None = None) -> list[str]:
-        """Append YouTube player-client args + geo-bypass to *cmd* for YouTube links."""
+    def _is_fatal_failure(stderr: str) -> bool:
+        """True when no player client (and no retry) can fix this URL.
+
+        A missing JavaScript runtime, a DRM-only video and a private/removed one
+        fail identically on every client, so walking the rest of the chain only
+        adds latency and buries the real reason under the first client's
+        generic "Requested format is not available".
+        """
+        low = (stderr or "").lower()
+        return any(marker in low for marker in _FATAL_YTDLP_MARKERS)
+
+    @classmethod
+    def is_fatal_error(cls, message: str) -> bool:
+        """Public form of :meth:`_is_fatal_failure` for other modules.
+
+        Accepts both yt-dlp's raw stderr and the sentence
+        :meth:`_failure_message` already built from it — the caller usually has
+        the second one, and it no longer contains the original markers.
+        """
+        text = (message or "").strip()
+        if text in {sentence for _, sentence in _FAILURE_EXPLANATIONS}:
+            return True
+        return cls._is_fatal_failure(text)
+
+    @staticmethod
+    def _explain_failure(stderr: str) -> str:
+        """The sentence a user needs for a known failure, else ``""``."""
+        low = (stderr or "").lower()
+        for markers, sentence in _FAILURE_EXPLANATIONS:
+            if any(marker in low for marker in markers):
+                return sentence
+        return ""
+
+    @classmethod
+    def _failure_message(cls, stderr: str, limit: int = 500) -> str:
+        """User-facing failure text: the cause when known, else yt-dlp's own."""
+        explained = cls._explain_failure(stderr)
+        if explained:
+            return explained
+        return f"yt-dlp failed: {(stderr or '').strip()[:limit]}"
+
+    @staticmethod
+    def _append_youtube_args(cmd: list[str], url: str, client: str | None = None,
+                             js_runtime_args: Optional[list[str]] = None) -> list[str]:
+        """Append YouTube player-client args + geo-bypass to *cmd* for YouTube links.
+
+        ``js_runtime_args`` is the ``--js-runtimes`` pair for a JavaScript
+        runtime yt-dlp would not find on PATH itself (see
+        :meth:`set_js_runtime`).  Without one yt-dlp cannot solve YouTube's "n"
+        challenge and every client answers "Requested format is not available".
+        """
         if MediaExtractor._is_youtube_url(url):
             client = client or _YOUTUBE_CLIENT_CANDIDATES[0]
             cmd += ["--extractor-args", f"youtube:player_client={client}"]
+            if js_runtime_args:
+                cmd += js_runtime_args
             cmd.append("--geo-bypass")
         return cmd
 
@@ -381,7 +542,14 @@ class MediaExtractor(BaseDownloaderModule):
         try:
             cmd = [ytdlp_path, "--simulate", "--no-download",
                    "--no-warnings", "--no-check-certificates"]
-            MediaExtractor._append_youtube_args(cmd, url)
+            # A probe against YouTube without a JavaScript runtime always fails,
+            # which would make a perfectly good link look unhandleable.
+            try:
+                js_name, js_path = DependencyManager().find_js_runtime()
+            except Exception:  # noqa: BLE001
+                js_name, js_path = "", ""
+            MediaExtractor._append_youtube_args(
+                cmd, url, None, _js_runtime_spec(js_name, js_path))
             cmd.append(url)
             proc = await asyncio.create_subprocess_exec(
                 *cmd, **platform_utils.subprocess_kwargs(),
@@ -410,11 +578,17 @@ class MediaExtractor(BaseDownloaderModule):
         stdout = b""
         last_err = ""
         for idx, cand in enumerate(candidates):
-            cmd = [self._ytdlp, "--no-download", "--no-warnings",
+            cmd = [self._ytdlp, "--no-download",
                    "--no-check-certificates"]
+            # No --no-warnings here: yt-dlp's warnings carry the real cause
+            # ("n challenge solving failed", "PO Token … skipped", "DRM
+            # protected"), and suppressing them is how a missing JavaScript
+            # runtime surfaced as a bare "Requested format is not available".
+            if not self._is_youtube_url(url):
+                cmd.append("--no-warnings")
             cmd += (["--dump-single-json", "--flat-playlist"] if single
                     else ["--dump-json"])
-            self._append_youtube_args(cmd, url, cand)
+            self._append_youtube_args(cmd, url, cand, self._js_runtime_args())
             if self._proxy_manager and self._proxy_manager.enabled:
                 cmd += self._proxy_manager.get_ytdlp_args()
             cmd.append(url)
@@ -427,8 +601,10 @@ class MediaExtractor(BaseDownloaderModule):
                     self._yt_client = cand
                 break
             last_err = stderr.decode(errors="replace")[:500]
+            if self._is_fatal_failure(last_err):
+                raise RuntimeError(self._failure_message(last_err))
             if cand is None or idx == len(candidates) - 1 or not self._is_retryable_failure(last_err):
-                raise RuntimeError(f"yt-dlp failed: {last_err}")
+                raise RuntimeError(self._failure_message(last_err))
             logger.warning(
                 "yt-dlp metadata failed with player_client=%s (%s) — retrying with the next client",
                 cand, last_err.strip().splitlines()[0][:160] if last_err.strip() else "unknown error",
@@ -655,6 +831,7 @@ class MediaExtractor(BaseDownloaderModule):
         errors: list[tuple[str, str]] = []
         success = False
         final_path = ""
+        fatal_err = ""
         for idx, client in enumerate(candidates):
             # One extra try on the *same* client: YouTube's "SABR-only" /
             # "formats missing a URL" answer is intermittent — the identical
@@ -674,6 +851,13 @@ class MediaExtractor(BaseDownloaderModule):
                     final_path = published
                     break
                 errors.append((client or "(default)", err))
+                if self._is_fatal_failure(err):
+                    # A missing JavaScript runtime / DRM-only / private video
+                    # fails the same way on every client: walking the rest of
+                    # the chain is 40 s of nothing, and the final message then
+                    # blames the wrong thing.
+                    fatal_err = err
+                    break
                 if kind == "quality":
                     # Not a flaky answer — the client simply served something
                     # else.  Another client may still have the real stream, and
@@ -702,10 +886,10 @@ class MediaExtractor(BaseDownloaderModule):
                 if client:
                     self._yt_client = client
                 break
-            if client is None:
+            if fatal_err or client is None:
                 break
 
-        if not success and expected_height:
+        if not success and expected_height and not fatal_err:
             # No client served the requested height (a reduced ladder, a
             # PO-token gate, or the video simply tops out lower today).  Take
             # the best there is instead of failing — but pick the client whose
@@ -746,6 +930,12 @@ class MediaExtractor(BaseDownloaderModule):
 
         self._cancel_events.pop(job.id, None)
         if not success:
+            if fatal_err:
+                # The cause is known and no client can change it: say what it
+                # is instead of listing a generic per-client error.
+                logger.error("%s could not be downloaded: %s", job.url,
+                             MediaExtractor._explain_failure(fatal_err) or fatal_err[:300])
+                raise RuntimeError(self._failure_message(fatal_err))
             # Report the *first* failure: the last one is usually a downstream
             # client that was never viable (a PO-token warning tells the user
             # nothing), while the first attempt is the one that nearly worked.
@@ -756,7 +946,7 @@ class MediaExtractor(BaseDownloaderModule):
                     len(errors), job.url, first_client, first_err[:300],
                 )
             raise RuntimeError(
-                f"yt-dlp failed: {first_err}"
+                self._failure_message(first_err)
                 + (f" (also tried {len(errors) - 1} more player clients)"
                    if len(errors) > 1 else "")
             )
@@ -796,8 +986,10 @@ class MediaExtractor(BaseDownloaderModule):
                 cmd += ["--audio-format", audio_ext]
         else:
             cmd = [self._ytdlp, "-f", fmt,
-                   "--merge-output-format", "mp4",
-                   "--newline", "--no-warnings", "-o", output_tpl]
+                   "--merge-output-format", "mp4", "--newline"]
+            if not self._is_youtube_url(job.url):
+                cmd.append("--no-warnings")
+            cmd += ["-o", output_tpl]
 
         # Tell yt-dlp where ffmpeg lives so it can merge video+audio streams
         if ffmpeg_dir:
@@ -817,7 +1009,7 @@ class MediaExtractor(BaseDownloaderModule):
 
         if job.metadata.get("subtitles"):
             cmd += ["--write-subs", "--sub-langs", "en"]
-        self._append_youtube_args(cmd, job.url, client)
+        self._append_youtube_args(cmd, job.url, client, self._js_runtime_args())
         if self._proxy_manager and self._proxy_manager.enabled:
             cmd += self._proxy_manager.get_ytdlp_args()
         cmd.append(job.url)

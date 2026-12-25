@@ -42,6 +42,20 @@ def fake_binary(path: Path, size: int = 4096) -> Path:
     return path
 
 
+def fake_runtime(path: Path) -> Path:
+    """A JavaScript runtime stand-in that *runs* and prints a version.
+
+    ``DependencyManager.find_js_runtime`` executes the candidate, so unlike
+    ``fake_binary`` this one has to be a real script — padded past the 1 KiB
+    ``_is_real_binary`` threshold, which a two-line script is not.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = "#!/bin/sh\necho 'deno 2.9.10'\n" + "#" * 2000 + "\n"
+    path.write_text(body, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
 def test_extract_named(tmp: Path) -> None:
     from omnidownloader.services.dependency_manager import DependencyManager
 
@@ -206,6 +220,14 @@ def test_cli(tmp: Path) -> None:
     for name in ("yt-dlp", "ffmpeg"):
         fake_binary(home / "deps" / name)
 
+    # yt-dlp cannot decode YouTube without a JavaScript runtime, so the
+    # installer treats it as required.  A deps/ deno that really runs is what
+    # `find_js_runtime` accepts (a stub binary would not).
+    res_js = run_cli(["--install-deps", "--check"], home)
+    check("--check still fails while the JavaScript runtime is missing",
+          res_js.returncode == 1 and "js-runtime" in res_js.stdout,
+          f"exit {res_js.returncode}")
+
     env_home = home
     env = dict(os.environ, OMNI_DOWNLOADER_HOME=str(env_home),
                PATH="/nonexistent-bin")
@@ -217,9 +239,12 @@ def test_cli(tmp: Path) -> None:
     check("unknown flags are rejected rather than ignored",
           res2.returncode == 2, f"exit {res2.returncode}")
 
+    fake_runtime(home / "deps" / "deno")
     res3 = run_cli(["--install-deps", "--check"], home)
-    check("--check exits 0 once both tools exist",
+    check("--check exits 0 once every tool exists",
           res3.returncode == 0, f"exit {res3.returncode}\n{res3.stdout}")
+    check("--check reports the JavaScript runtime as ok",
+          "js-runtime" in res3.stdout and "ok" in res3.stdout, res3.stdout.strip()[:200])
 
     res4 = run_cli(["--install-deps", "--quiet"], home)
     check("--install-deps on an already-complete install exits 0",

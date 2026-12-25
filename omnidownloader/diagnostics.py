@@ -26,6 +26,7 @@ from omnidownloader.core import platform_utils
 from omnidownloader.modules.media_extractor import (
     _YOUTUBE_CLIENT_CANDIDATES,
     MediaExtractor,
+    _js_runtime_spec,
 )
 from omnidownloader.services.dependency_manager import DependencyManager
 
@@ -116,6 +117,21 @@ def check_binaries() -> DependencyManager:
             "(that is every YouTube format above 360p)"
         )
 
+    js_name, js_path = deps.find_js_runtime()
+    _say(f"  js runtime  : {f'{js_name} at {js_path}' if js_path else '(none found)'}")
+    if js_path:
+        rc, out = _run([js_path, "--version"], timeout=30)
+        if rc == 0:
+            _say(f"  js version  : {out.splitlines()[0][:60] if out else '?'}")
+        else:
+            _finding(f"the JavaScript runtime will not run: {out.splitlines()[0][:120]}")
+    else:
+        _finding(
+            "no JavaScript runtime (deno/node) — yt-dlp cannot solve YouTube's "
+            "signature challenge, so every player client answers \"Requested "
+            "format is not available\"; run --install-deps to fetch deno"
+        )
+
     bogus = [p for p in deps._deps_dir.glob("*") if p.is_file() and not deps._is_real_binary(p)]
     for path in bogus:
         _finding(f"bogus dependency file (archive saved as a binary?): {path}")
@@ -127,6 +143,12 @@ async def check_player_clients(url: str) -> None:
     if not MediaExtractor._is_youtube_url(url):
         _say(f"  skipped: {url} is not a YouTube URL")
         return
+    # Without this the whole matrix fails on a machine that has no JavaScript
+    # runtime on PATH — and the report then blames YouTube, not the machine.
+    js_name, js_path = DependencyManager().find_js_runtime()
+    js_args = _js_runtime_spec(js_name, js_path)
+    if not js_args:
+        _say("  (no JavaScript runtime: every client is expected to fail)")
     with tempfile.TemporaryDirectory(prefix="omndiag-") as tmp:
         for client in _YOUTUBE_CLIENT_CANDIDATES:
             cmd = [
@@ -135,6 +157,7 @@ async def check_player_clients(url: str) -> None:
                 "--no-warnings", "--no-playlist",
                 "-P", tmp, "-o", f"{client}.%(ext)s",
                 "--extractor-args", f"youtube:player_client={client}",
+                *js_args,
                 url,
             ]
             rc, out = _run(cmd, timeout=120)
