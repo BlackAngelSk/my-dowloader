@@ -60,7 +60,18 @@ ARIA2_WIN_ASSET_RE = re.compile(r"win-64bit.*\.zip$", re.IGNORECASE)
 #: DRM protected" whenever the only surviving streams happened to be DRM.
 #: yt-dlp only enables ``deno`` by default and only looks on PATH, so a managed
 #: copy in ``deps/`` has to be passed with ``--js-runtimes``.
-JS_RUNTIME_NAMES: tuple[str, ...] = ("deno", "node", "bun", "quickjs")
+#: Runtimes yt-dlp can drive, in its own priority order.  ``quickjs`` is
+#: supported by yt-dlp but has no ``--version`` and needs a special build, so it
+#: cannot be probed the way the others are.
+JS_RUNTIME_NAMES: tuple[str, ...] = ("deno", "node", "bun")
+#: Lowest version yt-dlp's bundled challenge solver accepts (yt_dlp.utils.
+#: _jsruntime.MIN_SUPPORTED_VERSION).  An older Node runs fine and is still
+#: refused, so "it executes" is not enough to hand a runtime to yt-dlp.
+_MIN_JS_VERSION: dict[str, tuple[int, ...]] = {
+    "deno": (2, 3),
+    "node": (22, 0),
+    "bun": (1, 2, 11),
+}
 DENO_RELEASE = "https://github.com/denoland/deno/releases/latest/download"
 _DENO_URLS = {
     ("Linux", "x86_64"): f"{DENO_RELEASE}/deno-x86_64-unknown-linux-gnu.zip",
@@ -568,13 +579,48 @@ class DependencyManager:
         ``--js-runtimes``.
         """
         managed = self._deps_dir / self._binary_name("deno")
-        if self._is_real_binary(managed) and self._runs(str(managed)):
+        if self._is_real_binary(managed) and self._runtime_ok("deno", str(managed)):
             return "deno", str(managed)
         for name in JS_RUNTIME_NAMES:
             found = shutil.which(name)
-            if found and self._runs(found):
+            if found and self._runtime_ok(name, found):
                 return name, found
         return "", ""
+
+    def _runtime_ok(self, name: str, path: str) -> bool:
+        """True when *path* runs **and** is new enough for yt-dlp's solver.
+
+        An old Node (18/20, still extremely common on Windows) executes fine
+        and is refused by yt-dlp in turn, so passing it on would leave YouTube
+        broken with the same unhelpful error.  Below the minimum, the runtime
+        is skipped and :meth:`ensure_js_runtime` installs deno instead.
+        """
+        version = self._runtime_version(path)
+        if not version:
+            return False
+        minimum = _MIN_JS_VERSION.get(name)
+        return minimum is None or version >= minimum
+
+    @staticmethod
+    def _runtime_version(path: str) -> tuple[int, ...]:
+        """Version printed by ``<runtime> --version``, or ``()`` if it won't run."""
+        if not path or not Path(path).exists():
+            return ()
+        try:
+            proc = subprocess.run(
+                [path, "--version"],
+                capture_output=True, timeout=40,
+                **platform_utils.subprocess_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ()
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return ()
+        text = proc.stdout.decode(errors="replace")[:200]
+        match = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", text)
+        if not match:
+            return ()
+        return tuple(int(g) for g in match.groups() if g is not None)
 
     @property
     def js_runtime_path(self) -> str:
@@ -598,8 +644,8 @@ class DependencyManager:
         url = self._deno_url()
         if not url:
             raise OSError(
-                f"No deno build for {platform_utils.describe()} — "
-                + platform_utils.install_hint("deno")
+                f"no deno build for {platform_utils.system()} "
+                f"{platform_utils.arch()} — " + platform_utils.install_hint("deno")
             )
         logger.info("Downloading deno (JavaScript runtime) for %s %s…",
                     self._system, platform_utils.arch())
@@ -619,12 +665,13 @@ class DependencyManager:
         return str(dest)
 
     def _deno_url(self) -> str:
-        """The deno asset matching this platform *and* CPU architecture."""
-        return (
-            _DENO_URLS.get((self._system, platform_utils.arch()))
-            or _DENO_URLS.get((self._system, "x86_64"))
-            or ""
-        )
+        """The deno asset for this platform *and* CPU architecture, or ``""``.
+
+        No cross-architecture fallback: deno publishes no build for 32-bit
+        Windows or 32-bit ARM Linux, and silently fetching an x86_64 binary
+        there would fail later with a much worse message.
+        """
+        return _DENO_URLS.get((self._system, platform_utils.arch()), "")
 
     def optional_status(self) -> dict[str, bool]:
         """Per-tool availability for tools that are not required on every OS."""

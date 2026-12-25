@@ -108,6 +108,15 @@ if mode == "nojs":
 if mode == "drm":
     sys.stderr.write(FORMAT if client == "web_embedded" else DRM)
     sys.exit(1)
+if mode == "drm_noisy":
+    # The same DRM answer, but behind 700+ characters of WARNING lines — what
+    # YouTube's stderr looks like now that --no-warnings is gone.  A 500-char
+    # cut used to slice off the ERROR line and the verdict with it.
+    noise = "".join(
+        f"WARNING: [youtube] x: harmless deprecation notice {i} " + "-" * 60 + "\n"
+        for i in range(6))
+    sys.stderr.write(noise + DRM)
+    sys.exit(1)
 
 FORMATS = [
     {"format_id": "137", "height": 1080, "vcodec": "avc1", "acodec": "none",
@@ -161,19 +170,27 @@ def calls(log: Path) -> list[list[str]]:
 # ── pure checks ────────────────────────────────────────────────────
 
 def test_runtime_args() -> None:
-    check("a managed runtime is passed as RUNTIME:DIR",
+    check("a managed runtime is passed as RUNTIME:BINARY",
           _js_runtime_spec("deno", "/home/x/.omnidownloader/deps/deno")
-          == ["--js-runtimes", "deno:/home/x/.omnidownloader/deps"],
+          == ["--js-runtimes", "deno:/home/x/.omnidownloader/deps/deno"],
           str(_js_runtime_spec("deno", "/home/x/.omnidownloader/deps/deno")))
     check("without a name the runtime defaults to deno",
-          _js_runtime_spec("", "/d/deno") == ["--js-runtimes", "deno:/d"])
+          _js_runtime_spec("", "/d/deno") == ["--js-runtimes", "deno:/d/deno"])
+    # yt-dlp splits the value on the FIRST colon only (arg.split(':', 1)), so a
+    # Windows drive letter is not mistaken for the RUNTIME:PATH separator — the
+    # reason a full binary path is safe to pass.
+    win = _js_runtime_spec("deno", r"C:\Users\dead\.omnidownloader\deps\deno.exe")[1]
+    win_name, _, win_path = win.partition(":")
+    check("a Windows drive letter survives yt-dlp's RUNTIME:PATH split",
+          win_name == "deno" and win_path == r"C:\Users\dead\.omnidownloader\deps\deno.exe",
+          win)
     check("no runtime means no flag at all", _js_runtime_spec("deno", "") == [])
 
     ex = MediaExtractor(ytdlp_path="yt-dlp")
     check("a fresh extractor passes no runtime", ex._js_runtime_args() == [])
     ex.set_js_runtime("deno", "/deps/deno")
     check("set_js_runtime is what the command line sees",
-          ex._js_runtime_args() == ["--js-runtimes", "deno:/deps"])
+          ex._js_runtime_args() == ["--js-runtimes", "deno:/deps/deno"])
 
     yt_cmd = MediaExtractor._append_youtube_args([], YT_URL, "web_embedded")
     check("a non-runtime build keeps only the client args",
@@ -181,7 +198,7 @@ def test_runtime_args() -> None:
     yt_cmd = MediaExtractor._append_youtube_args(
         [], YT_URL, "web_embedded", ex._js_runtime_args())
     check("the runtime rides along with the player client",
-          "--js-runtimes" in yt_cmd and "deno:/deps" in yt_cmd, str(yt_cmd))
+          "--js-runtimes" in yt_cmd and "deno:/deps/deno" in yt_cmd, str(yt_cmd))
     plain = MediaExtractor._append_youtube_args(
         [], "https://example.com/video.mp4", None, ex._js_runtime_args())
     check("non-YouTube URLs get neither client nor runtime args", plain == [], str(plain))
@@ -194,7 +211,7 @@ def test_runtime_args() -> None:
     ex._ffmpeg = ""
     yt_dl = ex._build_download_cmd(job, "web_embedded", BEST_VIDEO_AUDIO, "", "%(title)s.%(ext)s")
     check("a YouTube download keeps warnings and carries the runtime",
-          "--no-warnings" not in yt_dl and "deno:/deps" in yt_dl, " ".join(yt_dl))
+          "--no-warnings" not in yt_dl and "deno:/deps/deno" in yt_dl, " ".join(yt_dl))
     job2 = DownloadJob(url="https://example.com/v.mp4", file_path="/tmp/x/out.mp4")
     other = ex._build_download_cmd(job2, None, BEST_VIDEO_AUDIO, "", "%(title)s.%(ext)s")
     check("other sites stay quiet and runtime-free",
@@ -245,7 +262,7 @@ async def test_metadata_fails_fast(tmp: Path) -> None:
     check("only one player client is asked when the cause is fatal",
           len(seen) == 1, f"{len(seen)} client calls")
     check("the metadata command carried --js-runtimes",
-          any("--js-runtimes" in argv and "deno:/deps" in argv for argv in seen),
+          any("--js-runtimes" in argv and "deno:/deps/deno" in argv for argv in seen),
           json.dumps(seen[0] if seen else []))
 
     tool, log = make_stub(tmp, "drm")
@@ -271,6 +288,34 @@ async def test_metadata_fails_fast(tmp: Path) -> None:
     check("a working client still yields its ladder", 1080 in heights, str(heights))
     check("the successful metadata call used the runtime",
           all("--js-runtimes" in argv for argv in calls(log)), f"{len(calls(log))} calls")
+
+
+async def test_noisy_stderr_is_still_read(tmp: Path) -> None:
+    """Warnings push the real ERROR line past 500 characters."""
+    tool, log = make_stub(tmp, "drm_noisy")
+    os.environ["OMNI_FAKE_LOG"], os.environ["OMNI_FAKE_MODE"] = str(log), "drm_noisy"
+    ex = MediaExtractor(ytdlp_path=tool)
+    try:
+        await ex.extract_metadata(YT_URL)
+        err = ""
+    except RuntimeError as exc:
+        err = str(exc)
+    check("a cause after hundreds of WARNING lines is still recognised",
+          "DRM" in err and len(calls(log)) == 1,
+          f"{len(calls(log))} client calls, {err[:80]}")
+
+    out = tmp / "noisy"
+    out.mkdir(exist_ok=True)
+    job = DownloadJob(url=YT_URL, file_path=str(out / "video.mp4"))
+    job.metadata.update({"format": "137+140", "expected_height": 1080})
+    try:
+        await ex.start_download(job)
+        err = ""
+    except RuntimeError as exc:
+        err = str(exc)
+    attempts = [argv for argv in calls(log) if "-f" in argv]
+    check("a noisy download failure is classified and stopped on the spot",
+          "DRM" in err and len(attempts) == 1, f"{len(attempts)} attempts, {err[:80]}")
 
 
 async def test_download_fails_fast(tmp: Path) -> None:
@@ -418,6 +463,81 @@ async def live_checks() -> None:
                 os.environ["OMNI_DOWNLOADER_HOME"] = old_home
 
 
+async def test_runtime_discovery(tmp: Path) -> None:
+    """What counts as "a usable JavaScript runtime" on either platform."""
+    from omnidownloader.core import platform_utils
+    from omnidownloader.services.dependency_manager import DependencyManager
+
+    deps = DependencyManager(deps_dir=str(tmp / "deps"))
+
+    # The installer must fetch the asset for *this* platform and CPU.
+    real_system, real_arch = deps._system, platform_utils.arch
+    try:
+        for system, arch, expected in (
+            ("Windows", "x86_64", "deno-x86_64-pc-windows-msvc.zip"),
+            ("Windows", "arm64", "deno-aarch64-pc-windows-msvc.zip"),
+            ("Linux", "x86_64", "deno-x86_64-unknown-linux-gnu.zip"),
+            ("Linux", "arm64", "deno-aarch64-unknown-linux-gnu.zip"),
+            ("Darwin", "arm64", "deno-aarch64-apple-darwin.zip"),
+        ):
+            deps._system = system
+            platform_utils.arch = lambda a=arch: a
+            url = deps._deno_url()
+            check(f"the {system} {arch} installer fetches {expected}",
+                  url.endswith("/" + expected), url)
+        platform_utils.arch = lambda: "x86"
+        check("32-bit builds get no wrong-architecture deno",
+              deps._deno_url() == "", deps._deno_url())
+        from omnidownloader.services import dependency_manager as dep_mod
+
+        real_which = dep_mod.shutil.which
+        dep_mod.shutil.which = lambda _name: None  # pretend nothing is on PATH
+        try:
+            try:
+                await deps.ensure_js_runtime()
+                msg = ""
+            except OSError as exc:
+                msg = str(exc)
+        finally:
+            dep_mod.shutil.which = real_which
+        check("an unsupported CPU gets an explanation, not a download",
+              "deno" in msg and "x86" in msg, msg[:120])
+    finally:
+        deps._system, platform_utils.arch = real_system, real_arch
+
+    # Versions: yt-dlp refuses old runtimes, so the app must not hand it one.
+    def runtime(name: str, version_line: str) -> str:
+        path = tmp / "deps" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/bin/sh\necho '{version_line}'\n" + "#" * 2000 + "\n")
+        path.chmod(0o755)
+        return str(path)
+
+    old_node = runtime("fake-old-node", "v20.11.0")
+    check("a Node 20 is rejected — yt-dlp needs 22+",
+          not deps._runtime_ok("node", old_node), old_node)
+    new_node = runtime("fake-new-node", "v22.11.0")
+    check("a Node 22 is accepted", deps._runtime_ok("node", new_node))
+    check("versions are read from the right place",
+          deps._runtime_version(new_node) == (22, 11, 0),
+          str(deps._runtime_version(new_node)))
+
+    # A stale deno in deps/ must not shadow the download of a newer one.
+    deno = tmp / "deps" / deps._binary_name("deno")
+    deno.write_text("#!/bin/sh\necho 'deno 2.1.0'\n" + "#" * 2000 + "\n")
+    deno.chmod(0o755)
+    check("a managed deno below 2.3 is not used",
+          not deps._runtime_ok("deno", str(deno)), str(deno))
+    deno.unlink()
+    fresh = runtime(deps._binary_name("deno"), "deno 2.9.10 (stable, release)")
+    name, path = deps.find_js_runtime()
+    check("a current managed deno is preferred over anything else",
+          name == "deno" and Path(path) == Path(fresh), f"{name}:{path}")
+    check("the version is parsed from deno's own banner",
+          deps._runtime_version(fresh) == (2, 9, 10),
+          str(deps._runtime_version(fresh)))
+
+
 async def main() -> int:
     test_runtime_args()
     test_failure_classification()
@@ -425,9 +545,15 @@ async def main() -> int:
         tmp = Path(raw)
         await test_metadata_fails_fast(tmp)
         await test_download_fails_fast(tmp)
+        noisy = tmp / "noisy_tmp"
+        noisy.mkdir()
+        await test_noisy_stderr_is_still_read(noisy)
         mgr = tmp / "mgr"
         mgr.mkdir()
         await test_manager_fails_the_job_without_downloading(mgr)
+        disc = tmp / "disc"
+        disc.mkdir()
+        await test_runtime_discovery(disc)
     if "--live" in sys.argv:
         await live_checks()
 

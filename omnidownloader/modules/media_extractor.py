@@ -233,12 +233,15 @@ def _height_selector(height: int) -> str:
 def _js_runtime_spec(name: str, path: str) -> list[str]:
     """``--js-runtimes`` pair for a runtime yt-dlp would not find by itself.
 
-    The *folder* is passed rather than the binary, because the separator in
-    ``RUNTIME:PATH`` is a colon and a Windows path starts with ``C:``.
+    The binary path is passed, not its folder: given a directory yt-dlp appends
+    the bare runtime name (``deno``) with no extension, which only works on
+    Windows by luck of ``CreateProcess`` adding ``.exe``.  A full path works on
+    every platform — yt-dlp splits the value on the *first* colon only
+    (``arg.split(':', 1)``), so a Windows ``C:\\…`` drive letter survives.
     """
     if not path:
         return []
-    return ["--js-runtimes", f"{name or 'deno'}:{Path(path).parent}"]
+    return ["--js-runtimes", f"{name or 'deno'}:{path}"]
 
 
 def _parse_size_bytes(value: float, unit: str) -> int:
@@ -297,13 +300,15 @@ class MediaExtractor(BaseDownloaderModule):
         #: managed copy in ``deps/``.
         self._js_runtime_name: str = ""
         self._js_runtime_path: str = ""
+        #: One-shot guard: don't re-probe PATH for a runtime on every command.
+        self._js_runtime_probed: bool = False
 
     def set_js_runtime(self, name: str = "", path: str = "") -> None:
         """Tell yt-dlp which JavaScript runtime to use for YouTube.
 
-        Passed as ``--js-runtimes <name>:<dir>``: yt-dlp enables only deno and
-        only searches PATH, so a deno downloaded into ``deps/`` (or a node the
-        user happens to have) is invisible to it otherwise.
+        Passed as ``--js-runtimes <name>:<binary path>``: yt-dlp enables only
+        deno and only searches PATH, so a deno downloaded into ``deps/`` (or a
+        node the user happens to have) is invisible to it otherwise.
         """
         self._js_runtime_name = name or ("deno" if path else "")
         self._js_runtime_path = path or ""
@@ -319,8 +324,9 @@ class MediaExtractor(BaseDownloaderModule):
         (``--diagnose``, the test harness, a module built by hand) would
         otherwise download YouTube's streams with no runtime at all.
         """
-        if self._js_runtime_path:
+        if self._js_runtime_path or self._js_runtime_probed:
             return
+        self._js_runtime_probed = True
         try:
             name, path = DependencyManager().find_js_runtime()
         except Exception as exc:  # noqa: BLE001 - never block a download on this
@@ -445,7 +451,13 @@ class MediaExtractor(BaseDownloaderModule):
         explained = cls._explain_failure(stderr)
         if explained:
             return explained
-        return f"yt-dlp failed: {(stderr or '').strip()[:limit]}"
+        # No known cause: still never lead with a WARNING line — YouTube's
+        # stderr starts with those now — prefer the last ERROR line.
+        lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+        for line in reversed(lines):
+            if line.startswith("ERROR:"):
+                return f"yt-dlp failed: {line[:limit]}"
+        return f"yt-dlp failed: {(' '.join(lines) or '').strip()[:limit]}"
 
     @staticmethod
     def _append_youtube_args(cmd: list[str], url: str, client: str | None = None,
@@ -542,14 +554,17 @@ class MediaExtractor(BaseDownloaderModule):
         try:
             cmd = [ytdlp_path, "--simulate", "--no-download",
                    "--no-warnings", "--no-check-certificates"]
-            # A probe against YouTube without a JavaScript runtime always fails,
-            # which would make a perfectly good link look unhandleable.
-            try:
-                js_name, js_path = DependencyManager().find_js_runtime()
-            except Exception:  # noqa: BLE001
-                js_name, js_path = "", ""
-            MediaExtractor._append_youtube_args(
-                cmd, url, None, _js_runtime_spec(js_name, js_path))
+            js_args: list[str] = []
+            if MediaExtractor._is_youtube_url(url):
+                # A probe against YouTube without a JavaScript runtime always
+                # fails, which would make a good link look unhandleable.  No
+                # runtime lookup for every other site: it costs a subprocess.
+                try:
+                    js_name, js_path = DependencyManager().find_js_runtime()
+                except Exception:  # noqa: BLE001
+                    js_name, js_path = "", ""
+                js_args = _js_runtime_spec(js_name, js_path)
+            MediaExtractor._append_youtube_args(cmd, url, None, js_args)
             cmd.append(url)
             proc = await asyncio.create_subprocess_exec(
                 *cmd, **platform_utils.subprocess_kwargs(),
@@ -600,7 +615,11 @@ class MediaExtractor(BaseDownloaderModule):
                 if cand:
                     self._yt_client = cand
                 break
-            last_err = stderr.decode(errors="replace")[:500]
+            # Keep the whole stderr: with warnings enabled on YouTube the
+            # actual ERROR line sits *after* a few hundred characters of
+            # WARNING lines, and cutting at 500 used to drop the one line that
+            # says why.  Only the final message is shortened.
+            last_err = stderr.decode(errors="replace")
             if self._is_fatal_failure(last_err):
                 raise RuntimeError(self._failure_message(last_err))
             if cand is None or idx == len(candidates) - 1 or not self._is_retryable_failure(last_err):
@@ -1194,7 +1213,10 @@ class MediaExtractor(BaseDownloaderModule):
             returncode, stderr_out, chosen = await self._stream_download(
                 cmd, job, progress_callback)
             if returncode != 0:
-                return False, "", stderr_out[:500], "error"
+                # Not truncated: the fatal/retryable verdict and the
+                # explanation are read from this text, and YouTube's ERROR line
+                # follows several WARNING lines.
+                return False, "", stderr_out[:4000], "error"
             produced = self._newest_file(attempt_dir)
             problem = self._quality_mismatch(produced, chosen, selector,
                                              expected_height)
