@@ -22,7 +22,7 @@
 - 📋 **Clipboard Monitor** — Auto-detects copied URLs (including magnets) and prompts to download
 - 📂 **Drag & Drop** — Drop .torrent files, or text files containing a list of links
 - 🩺 **Diagnostics** — `python -m omnidownloader --diagnose [--download]` measures a real end-to-end download and reports what is broken
-- 🖥️ **Linux, macOS and Windows** — one code path, with the OS differences confined to `core/platform_utils.py`
+- 🖥️ **Linux, macOS and Windows** — one code path, with the OS differences confined to `core/platform_utils.py` (not sure how to make it work on mac but it should work "hope sooo" )
 - ⚡ **Performance** — a pool of connections that share the work (a free one takes the
   largest remaining piece), RAM ring buffer (16–64 MB), disk pre-allocation, async I/O
 
