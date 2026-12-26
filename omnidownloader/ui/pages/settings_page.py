@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import pyqtSignal
-from PyQt6.QtWidgets import QVBoxLayout, QWidget
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtWidgets import QScrollArea, QVBoxLayout, QWidget
 
 from omnidownloader.ui.widgets.settings_panel import SettingsPanel
 
@@ -17,8 +17,15 @@ class SettingsPage(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         self._panel = SettingsPanel()
         self._panel.settings_changed.connect(self.settings_changed.emit)
-        layout.addWidget(self._panel)
-        layout.addStretch()
+        # The form outgrew a laptop window once cookies and media extras were
+        # added: without a scroll area Qt compresses the rows until labels
+        # overlap (the same trap the Anonymity and Scheduler pages hit).
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(self._panel)
+        layout.addWidget(scroll)
 
     def set_defaults(self, settings: dict) -> None:
         if "download_dir" in settings:
@@ -48,3 +55,11 @@ class SettingsPage(QWidget):
             combo.setCurrentIndex(idx if idx >= 0 else 0)
         if "cookie_file" in settings:
             self._panel._cookie_file_input.setText(str(settings["cookie_file"] or ""))
+        if "subtitle_langs" in settings:
+            self._panel._subs_langs_input.setText(str(settings["subtitle_langs"] or ""))
+        for key, box in (("auto_subs", self._panel._auto_subs_check),
+                         ("embed_subs", self._panel._embed_subs_check),
+                         ("sponsorblock", self._panel._sponsor_check),
+                         ("embed_extras", self._panel._embed_extras_check)):
+            if key in settings:
+                box.setChecked(bool(settings[key]))

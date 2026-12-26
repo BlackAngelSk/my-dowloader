@@ -515,6 +515,47 @@ class MediaExtractor(BaseDownloaderModule):
         return f"yt-dlp failed: {(' '.join(lines) or '').strip()[:limit]}"
 
     @staticmethod
+    def _extras_args(metadata: dict) -> list[str]:
+        """yt-dlp flags for the per-download extras chosen in the dialog.
+
+        Keys (all optional, the dialog and Settings both write them):
+
+        ``subtitle_langs``  languages to save, e.g. ``"en,sk"`` (``""`` = none)
+        ``auto_subs``       also fetch auto-generated subtitles
+        ``embed_subs``      mux the subtitles into the media file
+        ``sponsorblock``    ``True`` = remove the default category set,
+                            a string = explicit categories, ``"mark"`` = chapters
+        ``embed_extras``    embed thumbnail, metadata and chapters
+
+        Nothing here is fatal on its own: yt-dlp reports a missing subtitle or
+        thumbnail as a warning, and the download itself still completes.
+        """
+        args: list[str] = []
+        langs = str(metadata.get("subtitle_langs") or "").strip()
+        if langs:
+            args += ["--write-subs", "--sub-langs", langs]
+            if metadata.get("auto_subs"):
+                args.append("--write-auto-subs")
+            if metadata.get("embed_subs"):
+                # "best" can be json3/vtt; srt/vtt first is what players and
+                # the muxer actually use.
+                args += ["--sub-format", "srt/vtt/best", "--embed-subs"]
+        sponsor = metadata.get("sponsorblock")
+        if sponsor:
+            if sponsor is True:
+                # yt-dlp's own default set: all segments except "filler".
+                args += ["--sponsorblock-remove", "default"]
+            else:
+                cats = str(sponsor).strip().lower()
+                if cats == "mark":
+                    args += ["--sponsorblock-mark", "all"]
+                elif cats:
+                    args += ["--sponsorblock-remove", cats]
+        if metadata.get("embed_extras"):
+            args += ["--embed-thumbnail", "--embed-metadata", "--embed-chapters"]
+        return args
+
+    @staticmethod
     def _append_youtube_args(cmd: list[str], url: str, client: str | None = None,
                              js_runtime_args: Optional[list[str]] = None) -> list[str]:
         """Append YouTube player-client args + geo-bypass to *cmd* for YouTube links.
@@ -1095,8 +1136,12 @@ class MediaExtractor(BaseDownloaderModule):
         if rate > 0:
             cmd += ["--limit-rate", str(int(rate))]
 
-        if job.metadata.get("subtitles"):
-            cmd += ["--write-subs", "--sub-langs", "en"]
+        # Subtitles, SponsorBlock and embeds: the per-download choices from
+        # the format dialog (or the saved Settings defaults when it was
+        # skipped).  ``job.metadata["subtitles"]`` is the list of languages the
+        # *video* offers — that is metadata, not a choice, and used to make
+        # every video with subtitles silently download English ones.
+        cmd += self._extras_args(job.metadata)
         self._append_youtube_args(cmd, job.url, client, self._js_runtime_args())
         if self._proxy_manager and self._proxy_manager.enabled:
             cmd += self._proxy_manager.get_ytdlp_args()

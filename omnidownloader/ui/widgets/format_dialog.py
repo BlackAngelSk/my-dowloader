@@ -13,8 +13,8 @@ from typing import Optional
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
-    QCheckBox, QDialog, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-    QPushButton, QTabWidget, QVBoxLayout, QWidget,
+    QCheckBox, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QPushButton, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from omnidownloader.ui import icons, themes
@@ -370,6 +370,63 @@ class FormatSelectionDialog(QDialog):
         alay.addWidget(self._mp3_check)
         root.addWidget(self._tabs, 1)
 
+        # ── extras: subtitles · SponsorBlock · embeds ───────────
+        # Prefilled from the saved Settings defaults (metadata["extras_defaults"])
+        # so "what I always want" needs no clicks, and overridable per download.
+        defaults = self._metadata.get("extras_defaults") or {}
+        extras = QFrame()
+        extras.setObjectName("cardPanel")
+        extras.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        ex_lay = QVBoxLayout(extras)
+        ex_lay.setContentsMargins(12, 8, 12, 8)
+        ex_lay.setSpacing(6)
+
+        subs_row = QHBoxLayout()
+        subs_row.setSpacing(8)
+        self._subs_check = QCheckBox("Subtitles")
+        self._subs_check.setToolTip("Also save a subtitle file (e.g. .en.srt)")
+        self._subs_langs = QLineEdit(str(defaults.get("subtitle_langs") or ""))
+        self._subs_langs.setPlaceholderText("en,sk")
+        self._subs_langs.setFixedWidth(120)
+        available = self._metadata.get("subtitles") or []
+        if available:
+            self._subs_langs.setToolTip(
+                "Comma-separated language codes. This video offers: "
+                + ", ".join(str(x) for x in available[:8]))
+        self._auto_subs_check = QCheckBox("auto-generated")
+        self._embed_subs_check = QCheckBox("embed")
+        self._embed_subs_check.setToolTip("Mux the subtitles into the video file")
+        subs_row.addWidget(self._subs_check)
+        subs_row.addWidget(self._subs_langs)
+        subs_row.addWidget(self._auto_subs_check)
+        subs_row.addWidget(self._embed_subs_check)
+        subs_row.addStretch()
+        ex_lay.addLayout(subs_row)
+
+        media_row = QHBoxLayout()
+        media_row.setSpacing(8)
+        self._sponsor_check = QCheckBox("Skip sponsor segments")
+        self._sponsor_check.setToolTip(
+            "Remove SponsorBlock segments with ffmpeg (sponsor, self-promo, "
+            "intro/outro, …; the aggressive \"filler\" category is left in)")
+        self._embed_extras_check = QCheckBox("Embed thumbnail + metadata")
+        self._embed_extras_check.setToolTip(
+            "Write the thumbnail, title/date and chapters into the file")
+        media_row.addWidget(self._sponsor_check)
+        media_row.addWidget(self._embed_extras_check)
+        media_row.addStretch()
+        ex_lay.addLayout(media_row)
+        root.addWidget(extras)
+
+        # Checkbox defaults: a saved language list means subtitles are on.
+        self._subs_check.setChecked(bool(defaults.get("subtitle_langs")))
+        self._auto_subs_check.setChecked(bool(defaults.get("auto_subs")))
+        self._embed_subs_check.setChecked(bool(defaults.get("embed_subs")))
+        self._sponsor_check.setChecked(bool(defaults.get("sponsorblock")))
+        self._embed_extras_check.setChecked(bool(defaults.get("embed_extras")))
+        self._subs_check.toggled.connect(self._sync_extras_state)
+        self._sync_extras_state()
+
         # Answers "how big will the file be?" for whatever row is selected —
         # the per-row detail column can only hold a short string.
         self._summary_lbl = QLabel("Estimated download size: —")
@@ -392,6 +449,24 @@ class FormatSelectionDialog(QDialog):
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(self._start_btn)
         root.addLayout(btn_row)
+
+    def _sync_extras_state(self) -> None:
+        """Language/auto/embed only make sense while subtitles are ticked."""
+        on = self._subs_check.isChecked()
+        for widget in (self._subs_langs, self._auto_subs_check, self._embed_subs_check):
+            widget.setEnabled(on)
+
+    def _extras(self) -> dict:
+        """The per-download extras as job metadata (see MediaExtractor._extras_args)."""
+        subs_on = self._subs_check.isChecked()
+        return {
+            "subtitle_langs": ((self._subs_langs.text().strip() or "en")
+                               if subs_on else ""),
+            "auto_subs": bool(subs_on and self._auto_subs_check.isChecked()),
+            "embed_subs": bool(subs_on and self._embed_subs_check.isChecked()),
+            "sponsorblock": bool(self._sponsor_check.isChecked()),
+            "embed_extras": bool(self._embed_extras_check.isChecked()),
+        }
 
     def _populate_formats(self) -> None:
         """Parse formats into video and audio tabs.
@@ -693,4 +768,7 @@ class FormatSelectionDialog(QDialog):
 
     def _on_accept(self) -> None:
         if self._selected_id:
+            # Boxes can be ticked after a row was clicked, so the extras are
+            # read here rather than only inside _select_format().
+            self._result_data.update(self._extras())
             self.accept()

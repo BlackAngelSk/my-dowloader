@@ -41,6 +41,15 @@ from omnidownloader.modules.media_extractor import (  # noqa: E402
 
 YT_URL = "https://www.youtube.com/watch?v=HrG1F4080qY"
 RESULTS: list[tuple[str, bool, str]] = []
+_APP = None  #: keep the QApplication alive: a local goes away, and so do the widgets
+
+
+def qapp():
+    global _APP
+    from PyQt6.QtWidgets import QApplication
+
+    _APP = QApplication.instance() or QApplication(sys.argv[:1])
+    return _APP
 
 #: A miniature yt-dlp: logs its argv and answers metadata with a 1080p ladder.
 STUB = r'''
@@ -64,7 +73,14 @@ if any(a.startswith("--dump") for a in argv):
              "acodec": "mp4a.40.2", "ext": "m4a", "filesize": 5000},
         ]}))
     sys.exit(0)
-print("[download] 100% of 1.00KiB at 1.00MiB/s ETA 00:00")
+out = ""
+for i, a in enumerate(argv):
+    if a in ("-o", "--output") and i + 1 < len(argv):
+        out = argv[i + 1]
+if out:
+    Path(out.replace("%(title)s", "Fake Video").replace("%(ext)s", "mp4")
+         ).write_bytes(b"x" * 4096)
+print("[download] 100% of 4.00KiB at 1.00MiB/s ETA 00:00")
 sys.exit(0)
 '''
 
@@ -156,11 +172,9 @@ def test_cookie_error_messages() -> None:
 
 
 def test_settings_form_cookies() -> None:
-    from PyQt6.QtWidgets import QApplication
     from omnidownloader.ui.pages.settings_page import SettingsPage
 
-    app = QApplication.instance() or QApplication(sys.argv[:1])
-    assert app is not None
+    qapp()
     page = SettingsPage()
     page.set_defaults({"cookie_browser": "firefox", "cookie_file": "/tmp/c.txt"})
     settings = page._panel.get_settings()
@@ -192,6 +206,214 @@ def test_cookie_setting_reaches_the_engine() -> None:
           ex._cookie_args() == [])
 
 
+# ── media extras: subtitles · SponsorBlock · embeds ───────────────
+
+def test_extras_flags() -> None:
+    args = MediaExtractor._extras_args
+    check("no extras means no extra flags", args({}) == [], str(args({})))
+    check("the languages the video offers are not a choice",
+          args({"subtitles": ["en", "sk"]}) == [],
+          str(args({"subtitles": ["en", "sk"]})))
+    check("chosen languages become --write-subs/--sub-langs",
+          args({"subtitle_langs": "en,sk"})
+          == ["--write-subs", "--sub-langs", "en,sk"])
+    check("auto-generated subtitles are opt-in",
+          args({"subtitle_langs": "en", "auto_subs": True})
+          == ["--write-subs", "--sub-langs", "en", "--write-auto-subs"])
+    check("embedding subs prefers srt/vtt",
+          args({"subtitle_langs": "en", "embed_subs": True})
+          == ["--write-subs", "--sub-langs", "en",
+              "--sub-format", "srt/vtt/best", "--embed-subs"])
+    check("auto/embed flags are ignored when subtitles are off",
+          args({"subtitle_langs": "", "auto_subs": True, "embed_subs": True}) == [])
+    check("SponsorBlock removes yt-dlp's default category set",
+          args({"sponsorblock": True}) == ["--sponsorblock-remove", "default"])
+    check("explicit categories pass through",
+          args({"sponsorblock": "sponsor,selfpromo"})
+          == ["--sponsorblock-remove", "sponsor,selfpromo"])
+    check("'mark' only writes chapters",
+          args({"sponsorblock": "mark"}) == ["--sponsorblock-mark", "all"])
+    check("embeds ask for thumbnail, metadata and chapters",
+          args({"embed_extras": True})
+          == ["--embed-thumbnail", "--embed-metadata", "--embed-chapters"])
+    every = args({"subtitle_langs": "en", "auto_subs": True, "embed_subs": True,
+                  "sponsorblock": True, "embed_extras": True})
+    check("all extras together build one consistent argv",
+          every.count("--write-subs") == 1 and "--embed-chapters" in every
+          and "--sponsorblock-remove" in every, " ".join(every))
+
+
+def test_extras_reach_the_download_command(tmp: Path) -> None:
+    ex = MediaExtractor(ytdlp_path="yt-dlp")
+    job = DownloadJob(url=YT_URL, file_path=str(tmp / "out" / "v.mp4"))
+    job.metadata.update({"format": BEST_VIDEO_AUDIO, "subtitles": ["en", "sk"]})
+    plain = ex._build_download_cmd(job, "web_embedded", BEST_VIDEO_AUDIO, "",
+                                   "%(title)s.%(ext)s")
+    check("a video with subtitles no longer downloads English ones unasked",
+          "--write-subs" not in plain, " ".join(plain))
+
+    job.metadata.update({"subtitle_langs": "en,sk", "auto_subs": True,
+                         "sponsorblock": True, "embed_extras": True})
+    cmd = ex._build_download_cmd(job, "web_embedded", BEST_VIDEO_AUDIO, "",
+                                 "%(title)s.%(ext)s")
+    check("the dialog's choices reach the yt-dlp download command",
+          "--sub-langs" in cmd and "en,sk" in cmd and "--write-auto-subs" in cmd
+          and "--sponsorblock-remove" in cmd and "--embed-metadata" in cmd,
+          " ".join(cmd))
+
+    audio = DownloadJob(url=YT_URL, file_path=str(tmp / "out" / "a.m4a"))
+    audio.metadata.update({"audio_only": True, "audio_format": "140",
+                           "sponsorblock": True, "embed_extras": True})
+    acmd = ex._build_download_cmd(audio, "web_embedded", "140", "",
+                                  "%(title)s.%(ext)s")
+    check("audio-only downloads get the extras too",
+          "--sponsorblock-remove" in acmd and "--embed-thumbnail" in acmd,
+          " ".join(acmd))
+
+
+def test_dialog_extras() -> None:
+    from omnidownloader.ui.widgets.format_dialog import FormatSelectionDialog
+
+    qapp()
+    meta = {
+        "title": "Fake Video", "duration": 10,
+        "subtitles": ["en", "sk"],
+        "extras_defaults": {"subtitle_langs": "sk", "auto_subs": True,
+                            "embed_subs": False, "sponsorblock": True,
+                            "embed_extras": False},
+        "formats": [
+            {"format_id": "137", "height": 1080, "vcodec": "avc1",
+             "acodec": "none", "ext": "mp4", "filesize": 100000},
+            {"format_id": "140", "height": 0, "vcodec": "none",
+             "acodec": "mp4a.40.2", "ext": "m4a", "filesize": 5000},
+        ],
+    }
+    dlg = FormatSelectionDialog(meta)
+    check("the dialog opens with the saved subtitle default",
+          dlg._subs_check.isChecked() and dlg._subs_langs.text() == "sk",
+          f"{dlg._subs_check.isChecked()} {dlg._subs_langs.text()!r}")
+    check("the dialog opens with the saved SponsorBlock default",
+          dlg._sponsor_check.isChecked())
+    check("subtitle options are enabled while subtitles are ticked",
+          dlg._subs_langs.isEnabled() and dlg._auto_subs_check.isEnabled())
+    dlg._subs_check.setChecked(False)
+    check("turning subtitles off disables their options",
+          not dlg._subs_langs.isEnabled() and not dlg._embed_subs_check.isEnabled())
+
+    dlg._subs_check.setChecked(True)
+    dlg._subs_langs.setText("en,sk")
+    dlg._embed_subs_check.setChecked(True)
+    dlg._embed_extras_check.setChecked(True)
+    dlg._start_btn.click()  # accept
+    data = dict(dlg.result_data)
+    check("accepted extras carry the languages (even after picking a row first)",
+          data.get("subtitle_langs") == "en,sk" and data.get("embed_subs") is True,
+          str({k: data.get(k) for k in ("subtitle_langs", "embed_subs")}))
+    check("accepted extras carry SponsorBlock and embeds",
+          data.get("sponsorblock") is True and data.get("embed_extras") is True)
+    check("an empty subtitle box still means English when ticked",
+          dlg._extras()["subtitle_langs"] == "en,sk")
+    dlg.deleteLater()
+
+
+def test_manager_media_extras() -> None:
+    from omnidownloader.core.download_manager import DownloadManager
+
+    dm = DownloadManager(download_dir=tempfile.mkdtemp(prefix="omni-dm-"))
+    check("no extras by default", dm.media_extras["subtitle_langs"] == ""
+          and dm.media_extras["sponsorblock"] is False)
+    dm.set_media_extras({"subtitle_langs": " en,sk ", "sponsorblock": True,
+                         "auto_subs": "yes", "bogus_key": 1})
+    extras = dm.media_extras
+    check("extras are normalised (stripped languages, real booleans)",
+          extras["subtitle_langs"] == "en,sk" and extras["auto_subs"] is True
+          and extras["embed_subs"] is False, str(extras))
+    check("unknown extras keys are dropped", "bogus_key" not in extras)
+
+    dm.set_auto_quality("best")
+    choice = dm._auto_quality_choice({"formats": [{"height": 1080}]})
+    check("the auto-quality path applies the saved extras",
+          choice.get("subtitle_langs") == "en,sk"
+          and choice.get("sponsorblock") is True, str(choice))
+    dm.set_auto_quality("ask")
+    check("'ask' leaves the choice to the dialog",
+          dm._auto_quality_choice({"formats": [{"height": 1080}]}) == {})
+
+    check("'ask' is the default mode", dm._auto_quality == "ask", dm._auto_quality)
+
+
+async def test_manager_injects_extras(tmp: Path) -> None:
+    """_dispatch_job: defaults on the job, the auto-quality path and the argv."""
+    from omnidownloader.core.download_manager import DownloadManager
+
+    qapp()
+    tool, log = make_stub(tmp)
+    dm = DownloadManager(download_dir=str(tmp / "dl"))
+    ex = MediaExtractor(ytdlp_path=tool)
+    dm.register_module(ex)
+    dm.set_auto_quality("best")
+    dm.set_media_extras({"subtitle_langs": "sk", "sponsorblock": True,
+                         "embed_extras": True})
+    job = DownloadJob(url=YT_URL, module=DownloadModule.MEDIA)
+    dm._jobs[job.id] = job
+
+    await dm._dispatch_job(job)
+    check("the dialog would open with the saved extras on the job",
+          job.metadata.get("extras_defaults", {}).get("subtitle_langs") == "sk",
+          str(job.metadata.get("extras_defaults")))
+    check("an auto-quality job carries the saved extras",
+          job.metadata.get("subtitle_langs") == "sk"
+          and job.metadata.get("sponsorblock") is True
+          and job.metadata.get("embed_extras") is True,
+          str({k: job.metadata.get(k) for k in ("subtitle_langs", "sponsorblock",
+                                                "embed_extras")}))
+    check("the job completed with the extras wired in",
+          job.state == DownloadState.COMPLETED,
+          f"{job.state} {job.error_message or ''}")
+    dl = [argv for argv in calls(log) if "-f" in argv]
+    argv = dl[-1] if dl else []
+    check("the real download command carried them all",
+          "--sub-langs" in argv and "sk" in argv and "--sponsorblock-remove" in argv
+          and "--embed-thumbnail" in argv and "--embed-chapters" in argv,
+          " ".join(argv))
+
+
+def test_settings_form_extras() -> None:
+    from omnidownloader.ui.pages.settings_page import SettingsPage
+
+    qapp()
+    page = SettingsPage()
+    page.set_defaults({"subtitle_langs": "en,sk", "auto_subs": True,
+                       "embed_subs": True, "sponsorblock": True,
+                       "embed_extras": False})
+    s = page._panel.get_settings()
+    check("the settings form restores subtitle languages",
+          s.get("subtitle_langs") == "en,sk", str(s.get("subtitle_langs")))
+    check("the settings form restores the extras checkboxes",
+          s.get("auto_subs") is True and s.get("embed_subs") is True
+          and s.get("sponsorblock") is True and s.get("embed_extras") is False,
+          str({k: s.get(k) for k in ("auto_subs", "embed_subs",
+                                     "sponsorblock", "embed_extras")}))
+    page._panel._on_reset()
+    s2 = page._panel.get_settings()
+    check("Reset Defaults clears the media extras",
+          s2.get("subtitle_langs") == "" and s2.get("sponsorblock") is False)
+    page.deleteLater()
+
+
+def test_extras_setting_reaches_the_engine() -> None:
+    from omnidownloader.core.download_manager import DownloadManager
+    from omnidownloader.main import _apply_engine_settings
+
+    dm = DownloadManager(download_dir=tempfile.mkdtemp(prefix="omni-dm-"))
+    _apply_engine_settings(dm, [], {"subtitle_langs": "sk", "sponsorblock": True,
+                                    "embed_extras": True})
+    check("_apply_engine_settings hands the extras to the manager",
+          dm.media_extras["subtitle_langs"] == "sk"
+          and dm.media_extras["sponsorblock"] is True
+          and dm.media_extras["embed_extras"] is True, str(dm.media_extras))
+
+
 def test_config_defaults() -> None:
     from omnidownloader.services.config_store import DEFAULTS, ConfigStore
 
@@ -215,10 +437,19 @@ async def main() -> int:
     test_settings_form_cookies()
     test_cookie_setting_reaches_the_engine()
     test_config_defaults()
+    test_extras_flags()
+    test_manager_media_extras()
+    test_settings_form_extras()
+    test_extras_setting_reaches_the_engine()
+    test_dialog_extras()
     with tempfile.TemporaryDirectory(prefix="omni-xr-") as raw:
         tmp = Path(raw)
         (tmp / "out").mkdir()
         await test_cookies_reach_every_ytdlp_call(tmp)
+        test_extras_reach_the_download_command(tmp)
+        mgr2 = tmp / "mgr2"
+        mgr2.mkdir()
+        await test_manager_injects_extras(mgr2)
 
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n{passed}/{len(RESULTS)} checks passed")

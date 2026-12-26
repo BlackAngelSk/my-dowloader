@@ -105,6 +105,10 @@ def _apply_engine_settings(dm, modules, settings: dict) -> None:
         if hasattr(mod, "_download_dir"):
             mod._download_dir = dm.download_dir
     dm.set_auto_quality(str(settings.get("auto_quality") or "ask"))
+    # Subtitles / SponsorBlock / embeds: dialog defaults + the auto-quality path.
+    dm.set_media_extras({key: settings.get(key)
+                         for key in ("subtitle_langs", "auto_subs", "embed_subs",
+                                     "sponsorblock", "embed_extras")})
 
 
 def main() -> None:
@@ -170,6 +174,9 @@ def main() -> None:
         except (TypeError, ValueError):
             pass
     dm.set_auto_quality(saved.get("auto_quality", "ask"))
+    dm.set_media_extras({key: saved.get(key)
+                         for key in ("subtitle_langs", "auto_subs", "embed_subs",
+                                     "sponsorblock", "embed_extras")})
     if saved.get("proxy"):
         proxy_mgr.from_dict(saved["proxy"])
     if saved.get("kill_switch_interval"):

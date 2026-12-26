@@ -29,6 +29,18 @@ _PRIORITY_SORT = {Priority.HIGH: 0, Priority.NORMAL: 1, Priority.LOW: 2}
 _UNSAFE_FILENAME_CHARS = '<>:"/\\|?*\n\r\t'
 
 
+#: Per-download extras (subtitles, SponsorBlock, embeds).  The quality dialog
+#: shows these as its defaults; with "Auto quality" they are applied as-is.
+_MEDIA_EXTRAS_DEFAULTS: dict[str, Any] = {
+    "subtitle_langs": "",   # e.g. "en,sk"; "" = no subtitles
+    "auto_subs": False,
+    "embed_subs": False,
+    "sponsorblock": False,  # True = remove the SponsorBlock default set
+    "embed_extras": False,  # thumbnail + metadata + chapters
+}
+_MEDIA_EXTRAS_FLAGS = ("auto_subs", "embed_subs", "sponsorblock", "embed_extras")
+
+
 def _safe_filename(name: str, limit: int = 120) -> str:
     """Sanitise a title into a file name usable on Linux, macOS *and* Windows.
 
@@ -77,6 +89,8 @@ class DownloadManager(QObject):
         self._scheduler = None  # set later by main.py
         self._format_futures: dict[str, asyncio.Future] = {}
         self._format_loops: dict[str, asyncio.AbstractEventLoop] = {}
+        #: Default extras for media jobs (Settings → Media extras).
+        self._media_extras: dict[str, Any] = dict(_MEDIA_EXTRAS_DEFAULTS)
 
     @property
     def bandwidth_manager(self) -> BandwidthManager:
@@ -168,6 +182,28 @@ class DownloadManager(QObject):
         """Quality to use without asking ("ask" keeps the dialog)."""
         self._auto_quality = str(value or "ask").strip().lower() or "ask"
 
+    @property
+    def media_extras(self) -> dict[str, Any]:
+        return dict(self._media_extras)
+
+    def set_media_extras(self, extras: dict) -> None:
+        """Defaults for subtitles, SponsorBlock and embeds on media jobs.
+
+        The quality dialog opens with these pre-ticked (it gets them through
+        ``job.metadata["extras_defaults"]``) and the auto-quality path applies
+        them without a dialog, so a user who never opens Settings still gets
+        consistent behaviour between the two.
+        """
+        merged = dict(_MEDIA_EXTRAS_DEFAULTS)
+        for key in _MEDIA_EXTRAS_DEFAULTS:
+            value = (extras or {}).get(key)
+            if value is not None:
+                merged[key] = value
+        merged["subtitle_langs"] = str(merged.get("subtitle_langs") or "").strip()
+        for flag in _MEDIA_EXTRAS_FLAGS:
+            merged[flag] = bool(merged.get(flag))
+        self._media_extras = merged
+
     def _auto_quality_choice(self, metadata: dict) -> dict:
         """Format selection that answers the quality dialog in advance.
 
@@ -197,12 +233,15 @@ class DownloadManager(QObject):
                 return {}
             height = max(lower)
         from omnidownloader.modules.media_extractor import _height_selector
-        return {
+        choice = {
             "format": _height_selector(height),
             "expected_height": height,
             "quality_label": f"{height}p",
             "audio_only": False,
         }
+        # No dialog will open: the saved extras are the choice.
+        choice.update(self._media_extras)
+        return choice
 
     def set_default_task_rate(self, rate: float) -> None:
         """Set the default per-task bandwidth cap for all downloads."""
@@ -443,6 +482,10 @@ class DownloadManager(QObject):
                 # Fall through with defaults — start_download will handle it
                 job.metadata.setdefault("formats", [])
 
+            # The dialog opens with the saved extras pre-ticked; a playlist
+            # passes them on to its children.
+            job.metadata["extras_defaults"] = dict(self._media_extras)
+
             # A playlist has no single media to download: queue one job per
             # entry (after picking a quality once, which they all inherit).
             if job.metadata.get("is_playlist"):
@@ -551,6 +594,8 @@ class DownloadManager(QObject):
             "expected_height": job.metadata.get("expected_height", 0),
             "requested_height": job.metadata.get("requested_height", 0),
             "subtitles": job.metadata.get("subtitles", []),
+            **{key: job.metadata.get(key, default)
+               for key, default in _MEDIA_EXTRAS_DEFAULTS.items()},
             # Children must not re-prompt: the quality was chosen once above.
             "skip_format_dialog": True,
             "playlist_title": job.metadata.get("title", ""),

@@ -32,6 +32,13 @@ DEFAULTS: dict[str, Any] = {
     #: a browser name to read from, and/or a Netscape cookies.txt path.
     "cookie_browser": "",
     "cookie_file": "",
+    #: Defaults for the per-download media extras (the quality dialog opens with
+    #: these pre-ticked; "Auto quality" applies them without asking).
+    "subtitle_langs": "",
+    "auto_subs": False,
+    "embed_subs": False,
+    "sponsorblock": False,
+    "embed_extras": False,
     "proxy": {},
     "kill_switch_enabled": False,
     "kill_switch_interval": 15,
@@ -89,6 +96,11 @@ class ConfigStore:
             "theme": self.get("theme", "auto"),
             "cookie_browser": self.get("cookie_browser", ""),
             "cookie_file": self.get("cookie_file", ""),
+            "subtitle_langs": self.get("subtitle_langs", ""),
+            "auto_subs": self.get("auto_subs", False),
+            "embed_subs": self.get("embed_subs", False),
+            "sponsorblock": self.get("sponsorblock", False),
+            "embed_extras": self.get("embed_extras", False),
         }
 
     # ── history ─────────────────────────────────────────────────

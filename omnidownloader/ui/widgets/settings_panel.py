@@ -123,6 +123,34 @@ class SettingsPanel(QWidget):
         cookie_group.setLayout(cookie_form)
         root.addWidget(cookie_group)
 
+        # ── Media extras group ───────────────────────────────
+        # Defaults for the per-download choices the quality dialog offers; the
+        # dialog opens pre-ticked from here and "Auto quality" applies them
+        # without asking.
+        extras_group = QGroupBox("Media extras (yt-dlp sites)")
+        extras_form = QFormLayout()
+
+        self._subs_langs_input = QLineEdit()
+        self._subs_langs_input.setPlaceholderText("en,sk — empty = no subtitles")
+        self._subs_langs_input.setToolTip(
+            "Subtitle languages to save, comma-separated (yt-dlp codes: en, sk, "
+            "en.* …). Leave empty for no subtitle files.")
+        extras_form.addRow("Subtitles:", self._subs_langs_input)
+
+        self._auto_subs_check = QCheckBox("Also fetch auto-generated subtitles")
+        self._embed_subs_check = QCheckBox("Embed subtitles in the file")
+        self._sponsor_check = QCheckBox("Skip sponsor segments (SponsorBlock)")
+        self._sponsor_check.setToolTip(
+            "Remove SponsorBlock segments with ffmpeg (sponsor, self-promo, "
+            "intro/outro …; the aggressive \"filler\" category is left in)")
+        self._embed_extras_check = QCheckBox("Embed thumbnail, metadata and chapters")
+        for box in (self._auto_subs_check, self._embed_subs_check,
+                    self._sponsor_check, self._embed_extras_check):
+            extras_form.addRow(box)
+
+        extras_group.setLayout(extras_form)
+        root.addWidget(extras_group)
+
         # ── Theme group ──────────────────────────────────────
         theme_group = QGroupBox("Appearance")
         theme_form = QFormLayout()
@@ -210,6 +238,11 @@ class SettingsPanel(QWidget):
             "concurrent_fragments": self._fragments_spin.value(),
             "cookie_browser": self._cookie_combo.currentData() or "",
             "cookie_file": self._cookie_file_input.text().strip(),
+            "subtitle_langs": self._subs_langs_input.text().strip(),
+            "auto_subs": self._auto_subs_check.isChecked(),
+            "embed_subs": self._embed_subs_check.isChecked(),
+            "sponsorblock": self._sponsor_check.isChecked(),
+            "embed_extras": self._embed_extras_check.isChecked(),
         }
 
     def _on_save(self) -> None:
@@ -225,3 +258,7 @@ class SettingsPanel(QWidget):
         self._fragments_spin.setValue(4)
         self._cookie_combo.setCurrentIndex(0)
         self._cookie_file_input.clear()
+        self._subs_langs_input.clear()
+        for box in (self._auto_subs_check, self._embed_subs_check,
+                    self._sponsor_check, self._embed_extras_check):
+            box.setChecked(False)
