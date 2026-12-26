@@ -52,7 +52,9 @@ def test_config_roundtrip(tmp: Path) -> None:
     check("UI-facing settings dict is complete",
           set(fresh.settings()) == {"download_dir", "max_concurrent",
                                     "speed_limit_kbs", "per_task_limit_kbs",
-                                    "theme"},
+                                    "theme", "cookie_browser", "cookie_file",
+                                    "subtitle_langs", "auto_subs", "embed_subs",
+                                    "sponsorblock", "embed_extras"},
           str(sorted(fresh.settings())))
     check("a later save merges instead of dropping keys",
           fresh.save(theme="dark") and fresh.get("download_dir") == "/data/dl"

@@ -73,6 +73,10 @@ if any(a.startswith("--dump") for a in argv):
              "acodec": "mp4a.40.2", "ext": "m4a", "filesize": 5000},
         ]}))
     sys.exit(0)
+flag = os.environ.get("OMNI_FAKE_FAIL_FLAG", "")
+if flag and Path(flag).exists():
+    sys.stderr.write("ERROR: unable to download video data: HTTP Error 503: Service Unavailable\n")
+    sys.exit(1)
 out = ""
 for i, a in enumerate(argv):
     if a in ("-o", "--output") and i + 1 < len(argv):
@@ -414,6 +418,280 @@ def test_extras_setting_reaches_the_engine() -> None:
           and dm.media_extras["embed_extras"] is True, str(dm.media_extras))
 
 
+# ── retry ──────────────────────────────────────────────────────────
+
+def _failed_job(dm, **meta) -> DownloadJob:
+    job = DownloadJob(url=YT_URL, module=DownloadModule.MEDIA,
+                      file_name="Fake Video.mp4", file_path="/tmp/dl/Fake Video.mp4")
+    job.state = DownloadState.FAILED
+    job.error_message = "420: rate limited"
+    job.file_size = 1000
+    job.downloaded_bytes = 400
+    job.speed_bps = 12.0
+    job.started_at = 123.0
+    job.completed_at = 456.0
+    job.segments = [object()]
+    job.metadata = dict(meta)
+    dm._jobs[job.id] = job
+    return job
+
+
+def test_retry_state_reset() -> None:
+    from omnidownloader.core.download_manager import DownloadManager
+
+    dm = DownloadManager(download_dir=tempfile.mkdtemp(prefix="omni-dm-"))
+    job = _failed_job(dm, format="137+140", expected_height=1080,
+                      subtitle_langs="sk", sponsorblock=True,
+                      quality_note="1080p unavailable — downloaded 720p",
+                      actual_height=720, status_note="waiting for peers",
+                      checksum_verified="sha256 ok")
+    check("a failed job can be retried", dm.retry_job(job.id) is True)
+    check("the retry is queued again (PENDING)", job.state == DownloadState.PENDING,
+          job.state.value)
+    check("the previous error and progress are gone",
+          job.error_message == "" and job.downloaded_bytes == 0
+          and job.file_size == 0 and job.speed_bps == 0.0 and job.segments == []
+          and job.started_at is None and job.completed_at is None,
+          f"{job.error_message!r} {job.downloaded_bytes} {job.file_size}")
+    check("the chosen format, height and extras are kept",
+          job.metadata.get("format") == "137+140"
+          and job.metadata.get("expected_height") == 1080
+          and job.metadata.get("subtitle_langs") == "sk"
+          and job.metadata.get("sponsorblock") is True, str(job.metadata))
+    check("notes from the failed attempt are dropped",
+          not any(k in job.metadata for k in ("quality_note", "actual_height",
+                                              "status_note", "checksum_verified")),
+          str(job.metadata))
+    check("the retry does not ask for the quality again",
+          job.metadata.get("skip_format_dialog") is True)
+    check("the id is put back on the queue", job.id in dm._deferred_ids)
+
+    job.state = DownloadState.COMPLETED
+    check("a completed job is not 'retried' in place", dm.retry_job(job.id) is False)
+    check("an unknown job cannot be retried", dm.retry_job("nope") is False)
+
+
+async def test_retry_with_tasks() -> None:
+    from omnidownloader.core.download_manager import DownloadManager
+
+    dm = DownloadManager(download_dir=tempfile.mkdtemp(prefix="omni-dm-"))
+    job = _failed_job(dm)
+    live = asyncio.get_running_loop().create_future()
+    dm._active_tasks[job.id] = live
+    check("a job with a still-running task is not retried",
+          dm.retry_job(job.id) is False and job.state == DownloadState.FAILED)
+    live.set_result(None)  # the task finished (that is why the job failed)
+    check("a finished task does not block the retry",
+          dm.retry_job(job.id) is True and job.id not in dm._active_tasks)
+
+
+def test_retry_all_failed() -> None:
+    from omnidownloader.core.download_manager import DownloadManager
+
+    dm = DownloadManager(download_dir=tempfile.mkdtemp(prefix="omni-dm-"))
+    a = _failed_job(dm)
+    b = _failed_job(dm)
+    b.state = DownloadState.CANCELLED
+    done = _failed_job(dm)
+    done.state = DownloadState.COMPLETED
+    check("retry_all_failed re-queues every failed and cancelled job",
+          dm.retry_all_failed() == 2
+          and a.state == DownloadState.PENDING
+          and b.state == DownloadState.PENDING
+          and done.state == DownloadState.COMPLETED,
+          f"{a.state.value} {b.state.value} {done.state.value}")
+
+
+def test_enqueue_like() -> None:
+    from omnidownloader.core.download_manager import DownloadManager
+
+    dm = DownloadManager(download_dir=tempfile.mkdtemp(prefix="omni-dm-"))
+    old = DownloadJob(url="youtube.com/watch?v=abc", module=DownloadModule.MEDIA,
+                      file_path="/tmp/dl/Old Thu.mp4", file_name="Old Thu.mp4")
+    old.state = DownloadState.COMPLETED
+    old.metadata = {"format": "137+140", "expected_height": 1080,
+                    "subtitle_langs": "sk", "embed_extras": True,
+                    "quality_note": "note", "actual_height": 1080,
+                    "title": "Old Thu", "formats": [{"format_id": "137"}]}
+    new = dm.enqueue_like(old)
+    check("a history retry starts a fresh job with a new id",
+          new.id != old.id and new.id in dm._jobs)
+    check("the link is normalised and the routing kept",
+          new.url == "https://youtube.com/watch?v=abc"
+          and new.module == DownloadModule.MEDIA, new.url)
+    check("the choices are carried over, the notes are not",
+          new.metadata.get("format") == "137+140"
+          and new.metadata.get("expected_height") == 1080
+          and new.metadata.get("subtitle_langs") == "sk"
+          and new.metadata.get("embed_extras") is True
+          and "quality_note" not in new.metadata
+          and "actual_height" not in new.metadata
+          and "formats" not in new.metadata, str(new.metadata))
+    check("the fresh job does not re-open the quality dialog",
+          new.metadata.get("skip_format_dialog") is True)
+    check("it is queued like any other job", new.id in dm._deferred_ids)
+
+
+def test_retry_ui() -> None:
+    from omnidownloader.ui.pages.history_page import HistoryPage
+    from omnidownloader.ui.widgets.download_card import DownloadCard
+
+    qapp()
+    job = DownloadJob(url=YT_URL, module=DownloadModule.MEDIA, file_name="v.mp4")
+    job.state = DownloadState.FAILED
+    job.error_message = "boom"
+    card = DownloadCard(job)
+    seen: list[str] = []
+    card.retry_clicked.connect(seen.append)
+    check("a failed card offers Retry", card._retry_btn.isEnabled())
+    card._retry_btn.click()
+    check("clicking Retry reports the job id", seen == [job.id], str(seen))
+    job.state = DownloadState.DOWNLOADING
+    card.update_progress()
+    check("a running card does not offer Retry", not card._retry_btn.isEnabled())
+    job.state = DownloadState.COMPLETED
+    card.update_progress()
+    check("a completed card does not offer Retry either",
+          not card._retry_btn.isEnabled())
+    job.state = DownloadState.CANCELLED
+    card.update_progress()
+    check("a cancelled card can be retried", card._retry_btn.isEnabled())
+    card.deleteLater()
+
+    page = HistoryPage()
+    hj = DownloadJob(url=YT_URL, module=DownloadModule.MEDIA, file_name="v.mp4")
+    hj.state = DownloadState.FAILED
+    page.add_job(hj)
+    jseen: list[str] = []
+    page.retry_clicked.connect(jseen.append)
+    hcard = page._cards[hj.id]
+    check("a failed history row offers Retry with the right tooltip",
+          hcard._retry_btn.isEnabled() and hcard._retry_btn.toolTip() == "Retry",
+          hcard._retry_btn.toolTip())
+    hcard._retry_btn.click()
+    check("the history page forwards the retry", jseen == [hj.id], str(jseen))
+    check("the history page can hand a job back by id", page.job(hj.id) is hj)
+
+    # A retried job changes state under the same id: the old card must follow.
+    hj.state = DownloadState.COMPLETED
+    page.update_job(hj)
+    check("the history card updates when the retried job succeeds",
+          page._cards[hj.id]._badge.text() == "Completed"
+          and page._cards[hj.id]._retry_btn.toolTip() == "Download again",
+          page._cards[hj.id]._badge.text())
+
+    page2 = HistoryPage()
+    page2.add_job(DownloadJob(url="https://example.com/a.bin",
+                              module=DownloadModule.HTTP))
+    check("history dedupe still holds", len(page2._cards) == 1)
+    page.deleteLater()
+    page2.deleteLater()
+
+
+def test_main_window_retry_paths() -> None:
+    """MainWindow: dashboard Retry failed + History retry, wired to the manager."""
+    from omnidownloader.core.download_manager import DownloadManager
+    from omnidownloader.ui.main_window import MainWindow
+
+    qapp()
+    dm = DownloadManager(download_dir=tempfile.mkdtemp(prefix="omni-dm-"))
+    win = MainWindow(dm)
+    try:
+        failing = _failed_job(dm)
+        dm.job_added.emit(failing.id)  # let the dashboard build its card
+        win._dashboard.update_job(failing)
+        check("the dashboard shows 'Retry failed' while something has failed",
+              not win._dashboard._retry_all_btn.isHidden())
+        win._dashboard.retry_failed_requested.emit()
+        check("'Retry failed' re-queues the failed job",
+              failing.state == DownloadState.PENDING, failing.state.value)
+        check("and the button hides again once nothing is failed",
+              win._dashboard._retry_all_btn.isHidden())
+
+        # History row whose job object is known to the manager -> same job.
+        live = _failed_job(dm)
+        win._history.add_job(live)
+        win._on_history_retry(live.id)
+        check("a live failed job is retried in place",
+              live.state == DownloadState.PENDING)
+
+        # History row loaded from disk -> a brand-new job with the choices.
+        record = DownloadJob.from_dict({
+            "id": "oldrecord0001", "url": YT_URL, "module": "media",
+            "state": "failed", "file_name": "Old.mp4",
+            "file_path": "/tmp/dl/Old.mp4",
+            "metadata": {"format": "137+140", "expected_height": 1080,
+                         "subtitle_langs": "en"},
+        })
+        win._history.add_job(record)
+        win._on_history_retry(record.id)
+        fresh = [j for j in dm.all_jobs()
+                 if j.id not in (live.id, failing.id) and j.url == YT_URL]
+        check("a history record is re-enqueued as a new job with its choices",
+              len(fresh) == 1 and fresh[0].metadata.get("format") == "137+140"
+              and fresh[0].metadata.get("subtitle_langs") == "en",
+              str([(j.id, j.metadata.get("format")) for j in fresh]))
+    finally:
+        win.deleteLater()
+
+
+async def test_retry_through_the_running_engine(tmp: Path) -> None:
+    """The loop bug: a retried job's old task still in _active_tasks skipped it.
+
+    Runs the real DownloadManager.run() loop: the first dispatch fails (stub
+    yt-dlp answers 503), the job is retried after the flag is cleared, and the
+    loop has to pick it up and finish it.
+    """
+    import omnidownloader.main as main_mod
+    from omnidownloader.core.download_manager import DownloadManager
+
+    qapp()
+    tool, log = make_stub(tmp)
+    flag = tmp / "fail.flag"
+    flag.write_text("1")
+    os.environ["OMNI_FAKE_FAIL_FLAG"] = str(flag)
+
+    main_mod._loop = asyncio.get_running_loop()  # what main.py sets for the engine
+    dm = DownloadManager(max_concurrent=1, download_dir=str(tmp / "dl"))
+    ex = MediaExtractor(ytdlp_path=tool)
+    dm.register_module(ex)
+    dm.set_auto_quality("best")
+    runner = asyncio.create_task(dm.run())
+    try:
+        job = dm.enqueue(YT_URL, module_hint=DownloadModule.MEDIA)
+        for _ in range(200):
+            if job.state == DownloadState.FAILED:
+                break
+            await asyncio.sleep(0.05)
+        check("the first dispatch fails as scripted",
+              job.state == DownloadState.FAILED, f"{job.state} {job.error_message or ''}")
+        check("the failure text is kept on the job",
+              "503" in (job.error_message or ""), str(job.error_message)[:80])
+
+        flag.unlink()
+        check("the failed job is retried", dm.retry_job(job.id) is True)
+        for _ in range(200):
+            if job.state == DownloadState.COMPLETED:
+                break
+            await asyncio.sleep(0.05)
+        check("the running engine picks the retry up and finishes it",
+              job.state == DownloadState.COMPLETED,
+              f"{job.state} {job.error_message or ''}")
+        check("the retried download wrote its file",
+              job.state == DownloadState.COMPLETED and bool(job.file_path)
+              and Path(job.file_path).is_file(), str(job.file_path))
+        check("the dashboard card would show Queued again, not Failed",
+              job.error_message == "")
+    finally:
+        runner.cancel()
+        try:
+            await runner
+        except (asyncio.CancelledError, Exception):
+            pass
+        os.environ.pop("OMNI_FAKE_FAIL_FLAG", None)
+        main_mod._loop = None
+
+
 def test_config_defaults() -> None:
     from omnidownloader.services.config_store import DEFAULTS, ConfigStore
 
@@ -442,6 +720,11 @@ async def main() -> int:
     test_settings_form_extras()
     test_extras_setting_reaches_the_engine()
     test_dialog_extras()
+    test_retry_state_reset()
+    test_retry_all_failed()
+    test_enqueue_like()
+    test_retry_ui()
+    test_main_window_retry_paths()
     with tempfile.TemporaryDirectory(prefix="omni-xr-") as raw:
         tmp = Path(raw)
         (tmp / "out").mkdir()
@@ -450,6 +733,9 @@ async def main() -> int:
         mgr2 = tmp / "mgr2"
         mgr2.mkdir()
         await test_manager_injects_extras(mgr2)
+    await test_retry_with_tasks()
+    with tempfile.TemporaryDirectory(prefix="omni-engine-") as raw:
+        await test_retry_through_the_running_engine(Path(raw))
 
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     print(f"\n{passed}/{len(RESULTS)} checks passed")

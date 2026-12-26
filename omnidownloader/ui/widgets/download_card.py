@@ -73,6 +73,7 @@ class DownloadCard(QFrame):
     pause_clicked = pyqtSignal(str)
     resume_clicked = pyqtSignal(str)
     cancel_clicked = pyqtSignal(str)
+    retry_clicked = pyqtSignal(str)
     open_folder_clicked = pyqtSignal(str)
     preview_clicked = pyqtSignal(str)
     priority_changed = pyqtSignal(str, str)  # job_id, priority_value
@@ -148,7 +149,10 @@ class DownloadCard(QFrame):
         self._preview_btn = self._action_button("film", "Preview while downloading")
         self._preview_btn.clicked.connect(
             lambda: self.preview_clicked.emit(self._job.id))
-        for btn in (self._pause_btn, self._preview_btn,
+        self._retry_btn = self._action_button("refresh", "Retry the download")
+        self._retry_btn.clicked.connect(
+            lambda: self.retry_clicked.emit(self._job.id))
+        for btn in (self._pause_btn, self._retry_btn, self._preview_btn,
                     self._open_btn, self._cancel_btn):
             row1.addWidget(btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -248,6 +252,7 @@ class DownloadCard(QFrame):
             self._cancel_btn: ("close", c.text_3),
             self._open_btn: ("folder", c.text_2),
             self._preview_btn: ("film", c.text_2),
+            self._retry_btn: ("refresh", c.text_2),
         }
         for btn, (name, color) in glyphs.items():
             enabled = btn.isEnabled()
@@ -374,6 +379,11 @@ class DownloadCard(QFrame):
         self._open_btn.setEnabled(j.state == DownloadState.COMPLETED)
         self._preview_btn.setEnabled(
             j.state in (DownloadState.DOWNLOADING, DownloadState.COMPLETED))
+        # Only a finished failure can be retried: a running job has nothing to
+        # retry, and re-queueing a completed one belongs to History ("download
+        # again").
+        self._retry_btn.setEnabled(
+            j.state in (DownloadState.FAILED, DownloadState.CANCELLED))
         self._pause_btn.setToolTip("Resume" if paused else "Pause")
         self.apply_theme()
 

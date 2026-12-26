@@ -72,6 +72,8 @@ class DashboardPage(QWidget):
     preview_clicked = pyqtSignal(str)
     priority_changed = pyqtSignal(str, str)
     sequential_toggled = pyqtSignal(str, bool)
+    retry_requested = pyqtSignal(str)
+    retry_failed_requested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -185,6 +187,15 @@ class DashboardPage(QWidget):
             self._filter_buttons[key] = btn
             row.addWidget(btn, 0, Qt.AlignmentFlag.AlignLeft)
         row.addStretch()
+        # One click for "the whole queue died overnight": only shown while
+        # something has actually failed.
+        self._retry_all_btn = QPushButton("Retry failed")
+        self._retry_all_btn.setObjectName("ghostButton")
+        self._retry_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._retry_all_btn.setToolTip("Queue every failed or cancelled download again")
+        self._retry_all_btn.setVisible(False)
+        self._retry_all_btn.clicked.connect(self.retry_failed_requested.emit)
+        row.addWidget(self._retry_all_btn, 0, Qt.AlignmentFlag.AlignRight)
         self._count_label = QLabel("")
         self._count_label.setObjectName("muted")
         row.addWidget(self._count_label)
@@ -221,6 +232,7 @@ class DashboardPage(QWidget):
         card.preview_clicked.connect(self.preview_clicked.emit)
         card.priority_changed.connect(self.priority_changed.emit)
         card.sequential_toggled.connect(self.sequential_toggled.emit)
+        card.retry_clicked.connect(self.retry_requested.emit)
         self._cards[job.id] = card
         self._cards_layout.insertWidget(self._cards_layout.count() - 1, card)
         self._empty.setVisible(not self._cards or self._filter != "all")
@@ -283,6 +295,11 @@ class DashboardPage(QWidget):
 
         self._active_chip.set_value(str(downloading))
         self._queue_chip.set_value(str(queued))
+        failed = sum(1 for s in states if s in (DownloadState.FAILED,
+                                                DownloadState.CANCELLED))
+        self._retry_all_btn.setVisible(failed > 0)
+        self._retry_all_btn.setText(f"Retry failed ({failed})" if failed > 1
+                                    else "Retry failed")
 
         if not states:
             self._subtitle.setText("No transfers yet")

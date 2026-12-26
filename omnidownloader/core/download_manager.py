@@ -318,6 +318,89 @@ class DownloadManager(QObject):
                 self._post_to_loop(mod.resume(job))
             self._rebalance_bandwidth()
 
+    # ── retry ───────────────────────────────────────────────────
+
+    #: Metadata a retry keeps: the choices the user made.  Everything else in
+    #: ``metadata`` is a note or a probed number from the failed attempt.
+    _RETRY_KEEP_METADATA: tuple[str, ...] = (
+        "format", "expected_height", "audio_only", "audio_format",
+        "audio_format_ext", "quality_label", "subtitles", "subtitle_langs",
+        "auto_subs", "embed_subs", "sponsorblock", "embed_extras",
+        "expected_checksum", "estimated_size", "size_estimated", "size_note",
+    )
+
+    def retry_job(self, job_id: str) -> bool:
+        """Queue a failed or cancelled job again, in place.
+
+        The job keeps its id, so the dashboard card just goes back to "Queued"
+        instead of a second card appearing for the same link.  Returns True
+        when the job was re-queued (False: unknown id, still running, or not
+        in a retryable state).
+        """
+        job = self._jobs.get(job_id)
+        if job is None or job.state not in (DownloadState.FAILED,
+                                            DownloadState.CANCELLED):
+            return False
+        task = self._active_tasks.get(job_id)
+        if task is not None and not task.done():
+            return False
+        self._active_tasks.pop(job_id, None)
+        self._reset_for_retry(job)
+        self.job_state_changed.emit(job_id, job.state.value)
+        self._schedule_queue_put(job_id)
+        logger.info("Retrying job %s (%s)", job_id, job.url)
+        return True
+
+    def retry_all_failed(self) -> int:
+        """Retry every failed/cancelled job; returns how many were queued."""
+        return sum(1 for job_id in list(self._jobs) if self.retry_job(job_id))
+
+    @staticmethod
+    def _reset_for_retry(job) -> None:
+        """Put *job* back to a clean PENDING state, keeping what was chosen."""
+        job.error_message = ""
+        job.downloaded_bytes = 0
+        job.speed_bps = 0.0
+        job.avg_speed_bps = 0.0
+        job.file_size = 0
+        job.segments = []
+        job.thread_count = 0
+        job.started_at = None
+        job.completed_at = None
+        job._speed_samples = []
+        meta = job.metadata if isinstance(job.metadata, dict) else {}
+        for key in ("quality_note", "status_note", "actual_height",
+                    "checksum_verified"):
+            meta.pop(key, None)
+        if meta.get("format"):
+            # The quality was already chosen for this link: a retry is a
+            # retry, not a second interview.
+            meta["skip_format_dialog"] = True
+        job.metadata = meta
+        job.state = DownloadState.PENDING
+
+    def enqueue_like(self, job) -> DownloadJob:
+        """New job for the same link, keeping the choices made last time.
+
+        The History page holds records, not live jobs: "retry" / "download
+        again" there has to start a fresh job that still knows the format,
+        height and extras that were picked.
+        """
+        new_job = DownloadJob(url=normalize_url(job.url), priority=job.priority,
+                              sequential=job.sequential)
+        new_job.module = job.module
+        new_job.file_path = job.file_path
+        source = job.metadata if isinstance(job.metadata, dict) else {}
+        meta = {key: source[key] for key in self._RETRY_KEEP_METADATA
+                if key in source}
+        if meta.get("format"):
+            meta["skip_format_dialog"] = True
+        new_job.metadata = meta
+        self._jobs[new_job.id] = new_job
+        self.job_added.emit(new_job.id)
+        self._schedule_queue_put(new_job.id)
+        return new_job
+
     def set_job_priority(self, job_id: str, priority: Priority) -> None:
         """Change a job's priority and rebalance bandwidth."""
         job = self._jobs.get(job_id)
@@ -383,6 +466,10 @@ class DownloadManager(QObject):
                 await self._wakeup.wait()
                 continue
             _, _, job_id = heapq.heappop(self._heap)
+            # Prune finished dispatch tasks first: a retried job's previous
+            # task is done but still in the dict, and the guard below would
+            # otherwise skip the retry forever.
+            self._active_job_count()
             job = self._jobs.get(job_id)
             # Skip stale heap entries: the job may have been removed, already
             # dispatched via a re-ranked duplicate, or cancelled while queued.

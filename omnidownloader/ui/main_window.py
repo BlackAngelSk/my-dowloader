@@ -180,6 +180,9 @@ class MainWindow(QMainWindow):
         self._settings.settings_changed.connect(self._on_settings_changed)
         self._history.open_folder_clicked.connect(self._on_open_folder)
         self._history.remove_clicked.connect(self._on_remove_history)
+        self._history.retry_clicked.connect(self._on_history_retry)
+        self._dashboard.retry_requested.connect(self._dm.retry_job)
+        self._dashboard.retry_failed_requested.connect(self._on_retry_failed)
         # Scheduler rules are applied by main.py's _apply_scheduler_rules
         # against the scheduler instance; connecting them here as well applied
         # every rule edit twice.
@@ -265,7 +268,9 @@ class MainWindow(QMainWindow):
         if job:
             self._dashboard.update_job(job)
             if state in ("completed", "failed", "cancelled"):
-                self._history.add_job(job)
+                # update_job, not add_job: a retried job changes state under the
+                # same id and its history card must stop saying "Failed".
+                self._history.update_job(job)
 
     def _on_job_progress(self, job_id: str, pct: float, speed: float) -> None:
         job = self._dm.get_job(job_id)
@@ -314,6 +319,24 @@ class MainWindow(QMainWindow):
     def _on_remove_history(self, job_id: str) -> None:
         self._history.remove_job(job_id)
         self._dm.remove_job(job_id)
+
+    def _on_retry_failed(self) -> None:
+        """Queue every failed/cancelled job again (dashboard's Retry failed)."""
+        count = self._dm.retry_all_failed()
+        logger.info("Retrying %d failed download(s)", count)
+
+    def _on_history_retry(self, job_id: str) -> None:
+        """History's retry / download-again button.
+
+        A job that is still in the manager keeps its id (the card is just
+        re-queued); a row loaded from history.json starts a fresh job that
+        carries the format, height and extras that were chosen last time.
+        """
+        if self._dm.retry_job(job_id):
+            return
+        job = self._history.job(job_id)
+        if job is not None and job.url:
+            self._dm.enqueue_like(job)
 
     # Drag & drop
     def dragEnterEvent(self, a0) -> None:

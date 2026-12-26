@@ -36,6 +36,7 @@ class HistoryCard(QFrame):
 
     open_folder_clicked = pyqtSignal(str)
     remove_clicked = pyqtSignal(str)
+    retry_clicked = pyqtSignal(str)
 
     def __init__(self, job: DownloadJob, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -49,8 +50,7 @@ class HistoryCard(QFrame):
         layout.setContentsMargins(14, 10, 14, 10)
         layout.setSpacing(12)
 
-        suffix = Path(job.file_name or job.url).suffix.lstrip(".").upper() or "FILE"
-        self._tile = QLabel(suffix[:4])
+        self._tile = QLabel()
         self._tile.setObjectName("fileTile")
         self._tile.setFixedSize(34, 34)
         self._tile.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -58,18 +58,16 @@ class HistoryCard(QFrame):
 
         text = QVBoxLayout()
         text.setSpacing(2)
-        self._title = QLabel(job.file_name or job.url[:70])
+        self._title = QLabel()
         self._title.setObjectName("cardTitle")
-        self._meta = QLabel(self._meta_text())
+        self._meta = QLabel()
         self._meta.setObjectName("cardSub")
         text.addWidget(self._title)
         text.addWidget(self._meta)
         layout.addLayout(text, 1)
 
-        label, tone = _STATE_PILL.get(job.state, (job.state.value.title(), "idle"))
-        self._badge = QLabel(label)
+        self._badge = QLabel()
         self._badge.setObjectName("pill")
-        self._badge.setProperty("tone", tone)
         self._badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self._badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -77,22 +75,55 @@ class HistoryCard(QFrame):
         self._open_btn.setObjectName("cardAction")
         self._open_btn.setFixedSize(QSize(30, 30))
         self._open_btn.setToolTip("Show in folder")
-        self._open_btn.setEnabled(bool(job.file_path) and job.state == DownloadState.COMPLETED)
-        self._open_btn.clicked.connect(lambda: self.open_folder_clicked.emit(job.id))
+        self._open_btn.clicked.connect(lambda: self.open_folder_clicked.emit(self._job.id))
         layout.addWidget(self._open_btn)
+
+        # Failed or cancelled rows can go straight back into the queue; a
+        # completed one can be fetched again with the same choices.
+        self._retry_btn = QPushButton()
+        self._retry_btn.setObjectName("cardAction")
+        self._retry_btn.setFixedSize(QSize(30, 30))
+        self._retry_btn.clicked.connect(lambda: self.retry_clicked.emit(self._job.id))
+        layout.addWidget(self._retry_btn)
 
         self._remove_btn = QPushButton()
         self._remove_btn.setObjectName("cardAction")
         self._remove_btn.setFixedSize(QSize(30, 30))
         self._remove_btn.setToolTip("Remove from history")
-        self._remove_btn.clicked.connect(lambda: self.remove_clicked.emit(job.id))
+        self._remove_btn.clicked.connect(lambda: self.remove_clicked.emit(self._job.id))
         layout.addWidget(self._remove_btn)
 
-        self.apply_theme()
+        self._refresh()
 
     @property
     def job(self) -> DownloadJob:
         return self._job
+
+    def set_job(self, job: DownloadJob) -> None:
+        """Point the card at an updated job (a failed one was retried)."""
+        self._job = job
+        self._refresh()
+
+    def _refresh(self) -> None:
+        """Fill every widget from the current job state."""
+        job = self._job
+        suffix = Path(job.file_name or job.url).suffix.lstrip(".").upper() or "FILE"
+        self._tile.setText(suffix[:4])
+        self._title.setText(job.file_name or job.url[:70])
+        self._meta.setText(self._meta_text())
+        label, tone = _STATE_PILL.get(job.state, (job.state.value.title(), "idle"))
+        self._badge.setText(label)
+        self._badge.setProperty("tone", tone)
+        style = self._badge.style()
+        if style is not None:
+            style.unpolish(self._badge)
+            style.polish(self._badge)
+        self._open_btn.setEnabled(bool(job.file_path)
+                                  and job.state == DownloadState.COMPLETED)
+        retryable = job.state in (DownloadState.FAILED, DownloadState.CANCELLED)
+        self._retry_btn.setEnabled(bool(job.url))
+        self._retry_btn.setToolTip("Retry" if retryable else "Download again")
+        self.apply_theme()
 
     def _meta_text(self) -> str:
         parts = [_fmt_size(self._job.file_size)]
@@ -113,11 +144,14 @@ class HistoryCard(QFrame):
         self._open_btn.setIcon(icons.icon(
             "folder", c.text_2 if self._open_btn.isEnabled() else c.text_3, 16))
         self._remove_btn.setIcon(icons.icon("close", c.text_3, 16))
+        self._retry_btn.setIcon(icons.icon(
+            "refresh", c.text_2 if self._retry_btn.isEnabled() else c.text_3, 16))
 
 
 class HistoryPage(QWidget):
     open_folder_clicked = pyqtSignal(str)
     remove_clicked = pyqtSignal(str)
+    retry_clicked = pyqtSignal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -190,9 +224,23 @@ class HistoryPage(QWidget):
         card = HistoryCard(job)
         card.open_folder_clicked.connect(self.open_folder_clicked.emit)
         card.remove_clicked.connect(self.remove_clicked.emit)
+        card.retry_clicked.connect(self.retry_clicked.emit)
         self._cards[job.id] = card
         self._layout.insertWidget(self._layout.count() - 1, card)
         self._refresh_header()
+
+    def update_job(self, job: DownloadJob) -> None:
+        """Add *job* or refresh its card: a retried job changes state under the
+        same id, and the old card kept showing "Failed" after it succeeded."""
+        card = self._cards.get(job.id)
+        if card is None:
+            self.add_job(job)
+        else:
+            card.set_job(job)
+
+    def job(self, job_id: str) -> DownloadJob | None:
+        card = self._cards.get(job_id)
+        return card.job if card is not None else None
 
     def remove_job(self, job_id: str) -> None:
         card = self._cards.pop(job_id, None)
