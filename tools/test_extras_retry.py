@@ -82,8 +82,15 @@ for i, a in enumerate(argv):
     if a in ("-o", "--output") and i + 1 < len(argv):
         out = argv[i + 1]
 if out:
-    Path(out.replace("%(title)s", "Fake Video").replace("%(ext)s", "mp4")
-         ).write_bytes(b"x" * 4096)
+    target = Path(out.replace("%(title)s", "Fake Video").replace("%(ext)s", "mp4"))
+    target.write_bytes(b"x" * 4096)
+    if "--write-subs" in argv:
+        # What yt-dlp really does: the subtitle lands *after* the media, i.e.
+        # it is the newest file in the scratch directory.
+        import time
+        srt = target.with_name("Fake Video.en.srt")
+        srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n")
+        os.utime(srt, (time.time() + 5, time.time() + 5))
 print("[download] 100% of 4.00KiB at 1.00MiB/s ETA 00:00")
 sys.exit(0)
 '''
@@ -692,6 +699,66 @@ async def test_retry_through_the_running_engine(tmp: Path) -> None:
         main_mod._loop = None
 
 
+def test_sidecar_files_are_not_the_download(tmp: Path) -> None:
+    """Subtitles/thumbnail live beside the media: publishing "the newest file"
+    handed a .srt to the user as the download."""
+    from omnidownloader.modules.media_extractor import MediaExtractor as ME
+
+    scratch = tmp / "scratch"
+    scratch.mkdir(exist_ok=True)
+    media = scratch / "Some Video.mp4"
+    media.write_bytes(b"m" * 4096)
+    srt = scratch / "Some Video.en.srt"
+    srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nhallo\n")
+    thumb = scratch / "Some Video.jpg"
+    thumb.write_bytes(b"t" * 512)
+    os.utime(srt, (media.stat().st_mtime + 10, media.stat().st_mtime + 10))
+    os.utime(thumb, (media.stat().st_mtime + 20, media.stat().st_mtime + 20))
+
+    picked = ME._pick_media_file(scratch)
+    check("the media is picked, not the newer subtitle",
+          Path(picked) == media, Path(picked).name)
+    only = tmp / "only_srt"
+    only.mkdir(exist_ok=True)
+    lone = only / "Lonely.en.srt"
+    lone.write_text("1\n")
+    check("a directory with only a sidecar falls back to it instead of nothing",
+          Path(ME._pick_media_file(only)) == lone, ME._pick_media_file(only))
+
+    out = tmp / "published"
+    out.mkdir(exist_ok=True)
+    published, moved = ME._publish_result(str(media), out)
+    names = sorted(p.name for p in out.iterdir())
+    check("publishing moves the media into the download folder",
+          moved and Path(published) == out / "Some Video.mp4", published)
+    check("the subtitle and thumbnail travel with it",
+          names == ["Some Video.en.srt", "Some Video.jpg", "Some Video.mp4"],
+          str(names))
+    check("the scratch directory has nothing left",
+          not any(scratch.iterdir()))
+
+
+async def test_subtitle_download_keeps_the_media_as_the_result(tmp: Path) -> None:
+    """End to end: a stub yt-dlp writes the mp4 then a newer .srt."""
+    tool, log = make_stub(tmp)
+    out = tmp / "dl"
+    out.mkdir(exist_ok=True)
+    ex = MediaExtractor(ytdlp_path=tool)
+    job = DownloadJob(url=YT_URL, file_path=str(out / "Video.mp4"))
+    job.metadata.update({"format": BEST_VIDEO_AUDIO, "expected_height": 0,
+                         "subtitle_langs": "en"})
+    await ex.start_download(job)
+    check("the finished job points at the video, not the subtitle",
+          (job.file_path or "").endswith(".mp4"), job.file_path)
+    names = sorted(p.name for p in out.iterdir())
+    check("the subtitle ended up next to the video",
+          "Fake Video.en.srt" in names and "Fake Video.mp4" in names, str(names))
+    dl = [a for a in calls(log) if "-f" in a]
+    check("the download command asked for the subtitle",
+          dl and "--write-subs" in dl[-1] and "--sub-langs" in dl[-1],
+          " ".join(dl[-1] if dl else []))
+
+
 def test_config_defaults() -> None:
     from omnidownloader.services.config_store import DEFAULTS, ConfigStore
 
@@ -730,6 +797,12 @@ async def main() -> int:
         (tmp / "out").mkdir()
         await test_cookies_reach_every_ytdlp_call(tmp)
         test_extras_reach_the_download_command(tmp)
+        side = tmp / "side"
+        side.mkdir()
+        test_sidecar_files_are_not_the_download(side)
+        sub = tmp / "sub"
+        sub.mkdir()
+        await test_subtitle_download_keeps_the_media_as_the_result(sub)
         mgr2 = tmp / "mgr2"
         mgr2.mkdir()
         await test_manager_injects_extras(mgr2)

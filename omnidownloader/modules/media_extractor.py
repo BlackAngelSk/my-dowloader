@@ -174,6 +174,15 @@ _FAILURE_EXPLANATIONS: tuple[tuple[tuple[str, ...], str], ...] = (
 
 _PARTIAL_SUFFIXES = (".part", ".ytdl", ".temp")
 
+#: Files yt-dlp writes *next to* the media when an extra is enabled
+#: (subtitles, thumbnail, description, info json): never the download itself.
+#: A subtitle is written after the media, so picking "the newest file" in the
+#: scratch dir published a .srt as the download.
+_SIDECAR_SUFFIXES = (
+    ".srt", ".vtt", ".ass", ".ssa", ".lrc", ".json", ".jpg", ".jpeg", ".png",
+    ".webp", ".description", ".nfo", ".txt", ".mhtml",
+)
+
 
 # ── Regex for parsing yt-dlp download progress ─────────────────
 # Matches lines like:
@@ -1299,6 +1308,21 @@ class MediaExtractor(BaseDownloaderModule):
         except OSError as exc:
             logger.error("Could not move %s into %s: %s", src, output_dir, exc)
             return str(src), False
+        # Subtitles, the thumbnail and the info json share the media's name
+        # stem and belong beside it — left in the scratch dir they were deleted
+        # with it.
+        stem = src.stem + "."
+        for extra in list(src.parent.iterdir()):
+            if not extra.is_file() or not extra.name.startswith(stem):
+                continue
+            try:
+                target = output_dir / extra.name
+                if target.exists():
+                    target.unlink()
+                shutil.move(str(extra), str(target))
+            except OSError as exc:
+                logger.warning("Could not move %s into %s: %s",
+                               extra.name, output_dir, exc)
         return str(dst), True
 
     async def _run_attempt(self, job, client: str | None, selector: str,
@@ -1331,7 +1355,7 @@ class MediaExtractor(BaseDownloaderModule):
                 # explanation are read from this text, and YouTube's ERROR line
                 # follows several WARNING lines.
                 return False, "", stderr_out[:4000], "error"
-            produced = self._newest_file(attempt_dir)
+            produced = self._pick_media_file(attempt_dir)
             problem = self._quality_mismatch(produced, chosen, selector,
                                              expected_height)
             if problem:
@@ -1438,17 +1462,21 @@ class MediaExtractor(BaseDownloaderModule):
                 progress_callback(job)
 
     @staticmethod
-    def _newest_file(directory: Path) -> str:
-        """Newest finished file in *directory* (``.part`` leftovers skipped).
+    def _pick_media_file(directory: Path) -> str:
+        """The media file an attempt wrote — not the subtitles beside it.
 
-        Only ever called on a fresh per-attempt scratch directory, so the file
-        it returns is always the one the attempt just wrote.
+        With subtitles, an embedded thumbnail or an info json enabled the
+        scratch directory holds several files, and the newest one is the .srt
+        (yt-dlp writes it after the media).  The largest non-sidecar file is
+        the download; the sidecars are moved along by :meth:`_publish_result`.
         """
         files = [p for p in directory.glob("*")
                  if p.is_file() and not p.name.endswith(_PARTIAL_SUFFIXES)]
         if not files:
             return ""
-        return str(max(files, key=os.path.getmtime))
+        media = [p for p in files if p.suffix.lower() not in _SIDECAR_SUFFIXES]
+        pool = media or files  # nothing else left: hand over what there is
+        return str(max(pool, key=lambda p: (p.stat().st_size, p.stat().st_mtime)))
 
     def _resolve_ffmpeg_dir(self) -> str:
         """Return the directory containing ffmpeg, or empty string."""
