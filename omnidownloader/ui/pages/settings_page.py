@@ -42,3 +42,9 @@ class SettingsPage(QWidget):
                 self._panel._fragments_spin.setValue(int(settings["concurrent_fragments"]))
             except (TypeError, ValueError):
                 pass
+        if "cookie_browser" in settings:
+            combo = self._panel._cookie_combo
+            idx = combo.findData(str(settings["cookie_browser"] or ""))
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+        if "cookie_file" in settings:
+            self._panel._cookie_file_input.setText(str(settings["cookie_file"] or ""))

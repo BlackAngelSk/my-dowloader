@@ -98,6 +98,10 @@ def _apply_engine_settings(dm, modules, settings: dict) -> None:
         if isinstance(mod, MediaExtractor):
             mod.set_speed_limits(global_bps, task_bps)
             mod.set_concurrent_fragments(fragments)
+            # Sign-in cookies: without them age-gated / members-only videos and
+            # the "confirm you're not a bot" gate fail on every player client.
+            mod.set_cookies(settings.get("cookie_browser", ""),
+                            settings.get("cookie_file", ""))
         if hasattr(mod, "_download_dir"):
             mod._download_dir = dm.download_dir
     dm.set_auto_quality(str(settings.get("auto_quality") or "ask"))
@@ -247,6 +251,8 @@ def main() -> None:
             # managed deno in deps/ is invisible and YouTube downloads fail.
             name, runtime = deps.find_js_runtime()
             mod.set_js_runtime(name, runtime)
+            mod.set_cookies(saved.get("cookie_browser", ""),
+                            saved.get("cookie_file", ""))
             mod.set_speed_limits(_kbs_to_bps(saved.get("speed_limit_kbs")),
                                  _kbs_to_bps(saved.get("per_task_limit_kbs")))
             mod.set_concurrent_fragments(saved.get("concurrent_fragments", 4))

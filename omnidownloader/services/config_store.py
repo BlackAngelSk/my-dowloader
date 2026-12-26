@@ -28,6 +28,10 @@ DEFAULTS: dict[str, Any] = {
     "theme": "auto",
     #: Check GitHub at startup and install a newer version without asking.
     "auto_update": True,
+    #: Cookies for sign-in-gated sites (age-gated / members-only YouTube):
+    #: a browser name to read from, and/or a Netscape cookies.txt path.
+    "cookie_browser": "",
+    "cookie_file": "",
     "proxy": {},
     "kill_switch_enabled": False,
     "kill_switch_interval": 15,
@@ -83,6 +87,8 @@ class ConfigStore:
             "speed_limit_kbs": self.get("speed_limit_kbs", ""),
             "per_task_limit_kbs": self.get("per_task_limit_kbs", ""),
             "theme": self.get("theme", "auto"),
+            "cookie_browser": self.get("cookie_browser", ""),
+            "cookie_file": self.get("cookie_file", ""),
         }
 
     # ── history ─────────────────────────────────────────────────

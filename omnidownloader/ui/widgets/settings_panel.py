@@ -82,6 +82,47 @@ class SettingsPanel(QWidget):
         dl_group.setLayout(dl_form)
         root.addWidget(dl_group)
 
+        # ── Cookies group ────────────────────────────────────
+        # Age-gated, members-only and "confirm you're not a bot" videos have no
+        # anonymous route: yt-dlp has to borrow a signed-in browser session.
+        cookie_group = QGroupBox("Cookies (sign-in-gated sites)")
+        cookie_form = QFormLayout()
+
+        self._cookie_combo = QComboBox()
+        self._cookie_combo.addItem("Off", "")
+        for label, value in (("Chrome", "chrome"), ("Chromium", "chromium"),
+                             ("Firefox", "firefox"), ("Edge", "edge"),
+                             ("Brave", "brave"), ("Opera", "opera"),
+                             ("Vivaldi", "vivaldi"), ("Safari", "safari")):
+            self._cookie_combo.addItem(label, value)
+        self._cookie_combo.setToolTip(
+            "Read cookies from this browser so YouTube treats the download as "
+            "signed in. Close the browser first if reading fails.")
+        cookie_form.addRow("Use cookies from:", self._cookie_combo)
+
+        cookie_file_row = QHBoxLayout()
+        self._cookie_file_input = QLineEdit()
+        self._cookie_file_input.setPlaceholderText("cookies.txt (optional)")
+        self._cookie_file_input.setToolTip(
+            "A Netscape-format cookies.txt exported from a signed-in browser. "
+            "Used together with — or instead of — the browser above.")
+        self._cookie_file_btn = QPushButton("Browse…")
+        self._cookie_file_btn.clicked.connect(self._browse_cookie_file)
+        cookie_file_row.addWidget(self._cookie_file_input, 1)
+        cookie_file_row.addWidget(self._cookie_file_btn)
+        cookie_form.addRow("Cookie file:", cookie_file_row)
+
+        cookie_note = QLabel(
+            "Needed for age-gated, members-only and \"confirm you're not a bot\" "
+            "videos. Nothing is uploaded: yt-dlp reads the cookies locally."
+        )
+        cookie_note.setObjectName("muted")
+        cookie_note.setWordWrap(True)
+        cookie_form.addRow(cookie_note)
+
+        cookie_group.setLayout(cookie_form)
+        root.addWidget(cookie_group)
+
         # ── Theme group ──────────────────────────────────────
         theme_group = QGroupBox("Appearance")
         theme_form = QFormLayout()
@@ -152,6 +193,12 @@ class SettingsPanel(QWidget):
         if d:
             self._dir_input.setText(d)
 
+    def _browse_cookie_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select cookies.txt", "", "Cookie files (*.txt);;All files (*)")
+        if path:
+            self._cookie_file_input.setText(path)
+
     def get_settings(self) -> dict:
         return {
             "download_dir": self._dir_input.text(),
@@ -161,6 +208,8 @@ class SettingsPanel(QWidget):
             "theme": self._theme_combo.currentText().lower(),
             "auto_quality": self._quality_combo.currentData() or "ask",
             "concurrent_fragments": self._fragments_spin.value(),
+            "cookie_browser": self._cookie_combo.currentData() or "",
+            "cookie_file": self._cookie_file_input.text().strip(),
         }
 
     def _on_save(self) -> None:
@@ -174,3 +223,5 @@ class SettingsPanel(QWidget):
         self._theme_combo.setCurrentIndex(0)
         self._quality_combo.setCurrentIndex(0)
         self._fragments_spin.setValue(4)
+        self._cookie_combo.setCurrentIndex(0)
+        self._cookie_file_input.clear()

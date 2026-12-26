@@ -146,13 +146,20 @@ _FAILURE_EXPLANATIONS: tuple[tuple[tuple[str, ...], str], ...] = (
     ),
     (
         ("members-only", "join this channel"),
-        "This video is members-only: YouTube requires the channel membership "
-        "on a signed-in account, which yt-dlp does not have here.",
+        "This video is members-only: YouTube needs a signed-in account that "
+        "has joined the channel. Set Cookies in Settings (your browser or a "
+        "cookies.txt) and retry.",
     ),
     (
         ("confirm your age",),
-        "YouTube wants an age-verified signed-in account for this video, which "
-        "yt-dlp does not have here.",
+        "YouTube wants an age-verified signed-in account for this video. Set "
+        "Cookies in Settings (your browser or a cookies.txt) and retry.",
+    ),
+    (
+        ("sign in to confirm", "not a bot", "login required"),
+        "YouTube wants to confirm a signed-in human for this link. Set Cookies "
+        "in Settings (your browser or a cookies.txt), or turn on a proxy/Tor "
+        "if the network is flagged, then retry.",
     ),
     (
         ("not available in your country",),
@@ -230,6 +237,39 @@ def _height_selector(height: int) -> str:
 
 
 
+#: Browsers yt-dlp can read cookies from (``--cookies-from-browser``).  A
+#: profile can follow a colon: "chrome:Default".
+COOKIE_BROWSERS: tuple[str, ...] = (
+    "chrome", "chromium", "firefox", "edge", "brave", "opera", "vivaldi",
+    "safari", "whale",
+)
+
+
+def _cookie_args_from(browser: str = "", file: str = "") -> list[str]:
+    """yt-dlp cookie flags for a browser name and/or a cookies.txt path.
+
+    Without cookies, YouTube answers age-gated and members-only videos with
+    "Sign in to confirm your age" / "Join this channel", and a shared IP gets
+    "Sign in to confirm you're not a bot" — none of which any player client
+    can get around anonymously.
+    """
+    args: list[str] = []
+    raw = (browser or "").strip()
+    if raw:
+        # "chrome:Profile 1" — validate the browser, keep the profile as typed
+        # (profile names are case-sensitive on disk).
+        name, sep, profile = raw.partition(":")
+        name = name.strip().lower()
+        if name in COOKIE_BROWSERS:
+            args += ["--cookies-from-browser", f"{name}:{profile}" if sep else name]
+        else:
+            logger.warning("Ignoring unknown cookie browser %r", browser)
+    path = (file or "").strip()
+    if path:
+        args += ["--cookies", path]
+    return args
+
+
 def _js_runtime_spec(name: str, path: str) -> list[str]:
     """``--js-runtimes`` pair for a runtime yt-dlp would not find by itself.
 
@@ -302,6 +342,21 @@ class MediaExtractor(BaseDownloaderModule):
         self._js_runtime_path: str = ""
         #: One-shot guard: don't re-probe PATH for a runtime on every command.
         self._js_runtime_probed: bool = False
+        #: Sign-in cookies for yt-dlp: a browser name and/or cookies.txt path.
+        self._cookie_browser: str = ""
+        self._cookie_file: str = ""
+
+    def set_cookies(self, browser: str = "", file: str = "") -> None:
+        """Use a signed-in browser session (or a cookies.txt) for yt-dlp.
+
+        Unlocks age-gated and members-only videos and the "confirm you're not
+        a bot" gate that no anonymous player client can get past.
+        """
+        self._cookie_browser = (browser or "").strip()
+        self._cookie_file = (file or "").strip()
+
+    def _cookie_args(self) -> list[str]:
+        return _cookie_args_from(self._cookie_browser, self._cookie_file)
 
     def set_js_runtime(self, name: str = "", path: str = "") -> None:
         """Tell yt-dlp which JavaScript runtime to use for YouTube.
@@ -554,6 +609,15 @@ class MediaExtractor(BaseDownloaderModule):
         try:
             cmd = [ytdlp_path, "--simulate", "--no-download",
                    "--no-warnings", "--no-check-certificates"]
+            # Cookies too: a private/age-gated link on a site without a
+            # dedicated module can only be probed with a signed-in session.
+            try:
+                from omnidownloader.services.config_store import ConfigStore
+                _cfg = ConfigStore().load()
+                cmd += _cookie_args_from(_cfg.get("cookie_browser", ""),
+                                         _cfg.get("cookie_file", ""))
+            except Exception:  # noqa: BLE001 - a probe must never fail on config
+                pass
             js_args: list[str] = []
             if MediaExtractor._is_youtube_url(url):
                 # A probe against YouTube without a JavaScript runtime always
@@ -595,6 +659,7 @@ class MediaExtractor(BaseDownloaderModule):
         for idx, cand in enumerate(candidates):
             cmd = [self._ytdlp, "--no-download",
                    "--no-check-certificates"]
+            cmd += self._cookie_args()
             # No --no-warnings here: yt-dlp's warnings carry the real cause
             # ("n challenge solving failed", "PO Token … skipped", "DRM
             # protected"), and suppressing them is how a missing JavaScript
@@ -1013,6 +1078,10 @@ class MediaExtractor(BaseDownloaderModule):
         # Tell yt-dlp where ffmpeg lives so it can merge video+audio streams
         if ffmpeg_dir:
             cmd += ["--ffmpeg-location", ffmpeg_dir]
+
+        # Sign-in cookies apply to the download as well as to metadata: a
+        # video that needed them to *list* its formats needs them to fetch.
+        cmd += self._cookie_args()
 
         # Parallel fragments: the difference between one stream at a time and
         # using the whole line on HLS/DASH sources (most YouTube formats).
