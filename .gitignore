@@ -37,3 +37,4 @@ build/macos/
 build/windows/
 build/OmniDownloader/
 build/__pycache__/
+graphify-out/

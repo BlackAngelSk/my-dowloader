@@ -4,3 +4,4 @@
 # Batch files must keep CRLF on every checkout or cmd.exe mis-parses them
 *.bat text eol=crlf
 *.cmd text eol=crlf
+graphify-out/graph.json merge=graphify
